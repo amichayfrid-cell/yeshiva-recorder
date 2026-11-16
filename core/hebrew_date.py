@@ -228,6 +228,9 @@ def extract_audio_metadata_datetime(filepath: Union[str, Path]) -> Optional[date
     
     # 1. MP3 ID3
     if ext == ".mp3":
+        sony_dt = extract_sony_icd_datetime(p)
+        if sony_dt:
+            return sony_dt
         try:
             from mutagen.mp3 import MP3
             audio = MP3(str(p))
@@ -322,12 +325,6 @@ def extract_recording_datetime(
     fn_dt = parse_filename_datetime(fn)
     if fn_dt and 2000 <= fn_dt.year <= 2040:
         return fn_dt
-
-    # 2. Check Sony IC Recorder embedded hardware timestamp (reading only 4KB)
-    if p and p.is_file() and p.suffix.lower() == ".mp3":
-        sony_dt = extract_sony_icd_datetime(p)
-        if sony_dt:
-            return sony_dt
 
     # 2. File system modification timestamp (already in memory from os.scandir)
     base_dt = None
