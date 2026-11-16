@@ -512,10 +512,6 @@ function renderPendingLessons() {
         `;
         return;
     }
-            </div>
-        `;
-        return;
-    }
 
     listContainer.innerHTML = filtered.map(lesson => {
         const index = pendingLessons.indexOf(lesson);
