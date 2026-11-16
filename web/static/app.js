@@ -358,19 +358,17 @@ function renderPendingFolders() {
         `;
     }
 
-    // 2. "Upload Lessons" card
-    if (uploadLessons.length > 0 || totalSources <= 1) {
-        const isUploadSelected = (currentPendingSource === 'upload');
-        cardsHtml += `
-            <div class="folder-card ${isUploadSelected ? 'selected' : ''}" onclick="selectPendingFolder('upload')">
-                <span class="folder-icon">📤</span>
-                <div style="flex: 1; min-width: 0;">
-                    <div class="folder-name" title="העלאת שיעורים">העלאת שיעורים</div>
-                    <div class="folder-sub">${uploadLessons.length > 0 ? uploadLessons.length + ' שיעורים' : 'אין שיעורים'}</div>
-                </div>
+    // 2. "Upload Lessons" card (always visible so users can access uploaded lessons anytime)
+    const isUploadSelected = (currentPendingSource === 'upload');
+    cardsHtml += `
+        <div class="folder-card ${isUploadSelected ? 'selected' : ''}" onclick="selectPendingFolder('upload')">
+            <span class="folder-icon">📤</span>
+            <div style="flex: 1; min-width: 0;">
+                <div class="folder-name" title="העלאת שיעורים">העלאת שיעורים</div>
+                <div class="folder-sub">${uploadLessons.length > 0 ? uploadLessons.length + ' שיעורים' : 'אין שיעורים'}</div>
             </div>
-        `;
-    }
+        </div>
+    `;
 
     // 3. Separate card for EACH distinct recorder
     sortedRecorderLabels.forEach(lbl => {
