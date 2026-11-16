@@ -631,6 +631,41 @@ def set_recorder_source(
     invalidate_pending_lessons_cache()
     return JSONResponse({"status": "success", "filename": clean_fn, "recorder_label": clean_label})
 
+@app.post("/api/lessons/set_hebrew_date")
+def set_lesson_hebrew_date(
+    request: Request,
+    filename: str = Form(...),
+    hebrew_date: str = Form(...)
+):
+    if not is_authenticated(request):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    clean_fn = os.path.basename(filename.replace('\\', '/'))
+    clean_date = hebrew_date.strip().replace('/', '-')
+    if not clean_date:
+        raise HTTPException(status_code=400, detail="Hebrew date cannot be empty")
+
+    file_path = locate_lesson_file(clean_fn)
+    if not file_path or not file_path.exists():
+        raise HTTPException(status_code=404, detail="File not found")
+
+    m = re.match(r'^\(([^)]+)\)\s*(.+)$', file_path.name)
+    if m:
+        new_name = f"({clean_date}) {m.group(2)}"
+    else:
+        new_name = f"({clean_date}) {file_path.name}"
+
+    new_path = file_path.parent / new_name
+    try:
+        os.replace(str(file_path), str(new_path))
+        rec = storage.get_recorder_source(file_path.name)
+        if rec:
+            storage.set_recorder_source(new_name, rec)
+        invalidate_pending_lessons_cache()
+        return JSONResponse({"status": "success", "old_filename": clean_fn, "new_filename": new_name, "hebrew_date": clean_date})
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
 @app.get("/api/audio/stream")
 def stream_audio(request: Request, filename: str = Query(...), source_path: Optional[str] = Query(None)):
     if not is_authenticated(request):
