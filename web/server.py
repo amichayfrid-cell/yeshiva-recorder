@@ -451,10 +451,15 @@ def submit_student_note(
 _PENDING_LESSONS_CACHE: Optional[Dict[str, Any]] = None
 _PENDING_LESSONS_CACHE_TIME: float = 0.0
 _PENDING_CACHE_TTL: float = 8.0
+_FILE_LOCATION_CACHE: Dict[str, Path] = {}
 
 def invalidate_pending_lessons_cache():
     global _PENDING_LESSONS_CACHE
     _PENDING_LESSONS_CACHE = None
+    try:
+        _FILE_LOCATION_CACHE.clear()
+    except Exception:
+        pass
 
 def _fast_scan_dir_audio(dir_path: Path, recursive: bool = False, max_depth: int = 2) -> list[tuple[Path, os.stat_result]]:
     """High-speed audio file scanner using os.scandir with depth limit to avoid slow recursive SMB crawling."""
@@ -639,48 +644,30 @@ def set_recorder_source(
         raise HTTPException(status_code=401, detail="Unauthorized")
 
     clean_fn = os.path.basename((filename or "").replace('\\', '/'))
-    clean_label = storage.normalize_recorder_label(recorder_label) or recorder_label.strip()
+    clean_label = storage.clean_user_recorder_label(recorder_label)
     if not clean_label:
         clean_label = "מקלט 1"
 
     sorting_dir = get_sorting_dir()
-    if clean_fn:
-        storage.set_recorder_source(clean_fn, clean_label)
-        try:
-            curr_f = locate_lesson_file(clean_fn)
-            if curr_f and curr_f.is_file():
-                dest_dir = sorting_dir / clean_label
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                dest_path = dest_dir / curr_f.name
-                if curr_f.resolve() != dest_path.resolve():
-                    os.replace(str(curr_f), str(dest_path))
-        except Exception:
-            pass
-
     is_update_all = str(update_all).lower() in ("true", "1", "yes")
+
     if is_update_all:
         storage.set_all_recorders_source(old_label or "מקלט שמע", clean_label)
         if old_label and old_label != "מקלט שמע":
             storage.set_all_recorders_source("מקלט שמע", clean_label)
-
-        # Move folder and contents on disk
-        if old_label:
-            norm_old = storage.normalize_recorder_label(old_label) or old_label
-            for cand in set([old_label, norm_old]):
-                old_dir = sorting_dir / cand
-                new_dir = sorting_dir / clean_label
-                if old_dir.exists() and old_dir.is_dir() and old_dir.resolve() != new_dir.resolve():
-                    try:
-                        new_dir.mkdir(parents=True, exist_ok=True)
-                        for item in os.scandir(str(old_dir)):
-                            if item.is_file():
-                                os.replace(item.path, str(new_dir / item.name))
-                        try:
-                            old_dir.rmdir()
-                        except Exception:
-                            pass
-                    except Exception:
-                        pass
+    else:
+        if clean_fn:
+            storage.set_recorder_source(clean_fn, clean_label)
+            try:
+                curr_f = locate_lesson_file(clean_fn)
+                if curr_f and curr_f.is_file():
+                    dest_dir = sorting_dir / clean_label
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    dest_path = dest_dir / curr_f.name
+                    if curr_f.resolve() != dest_path.resolve():
+                        os.replace(str(curr_f), str(dest_path))
+            except Exception:
+                pass
 
     invalidate_pending_lessons_cache()
     return JSONResponse({"status": "success", "filename": clean_fn, "recorder_label": clean_label})
@@ -863,8 +850,6 @@ def change_note_status(request: Request, note_id: int = Form(...), status: str =
 
     success = storage.update_note_status(note_id, status)
     return JSONResponse({"status": "success" if success else "error"})
-
-_FILE_LOCATION_CACHE: Dict[str, Path] = {}
 
 def normalize_hebrew_string(s: str) -> str:
     """

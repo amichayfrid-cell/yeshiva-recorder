@@ -286,9 +286,11 @@ function syncSortOrderUI() {
 }
 
 // Fetch Pending Lessons
-async function loadPendingLessons() {
+async function loadPendingLessons(silent = false) {
     const listContainer = document.getElementById("lessons-list");
-    listContainer.innerHTML = `<div class="empty-state"><div class="icon">⏳</div><h3>טוען שיעורים...</h3></div>`;
+    if (!silent && listContainer) {
+        listContainer.innerHTML = `<div class="empty-state"><div class="icon">⏳</div><h3>טוען שיעורים...</h3></div>`;
+    }
 
     try {
         const res = await fetch("/api/lessons/pending");
@@ -301,11 +303,14 @@ async function loadPendingLessons() {
         pendingLessons = data.lessons || [];
         sortPendingLessons();
 
-        document.getElementById("pending-count").innerText = pendingLessons.length;
+        const pCount = document.getElementById("pending-count");
+        if (pCount) pCount.innerText = pendingLessons.length;
         renderPendingFolders();
         renderPendingLessons();
     } catch (e) {
-        listContainer.innerHTML = `<div class="empty-state"><div class="icon">⚠️</div><h3>שגיאה בטעינת השיעורים</h3><p>${e.message}</p></div>`;
+        if (!silent && listContainer) {
+            listContainer.innerHTML = `<div class="empty-state"><div class="icon">⚠️</div><h3>שגיאה בטעינת השיעורים</h3><p>${e.message}</p></div>`;
+        }
     }
 }
 
@@ -382,6 +387,7 @@ function renderPendingFolders() {
                     <div class="folder-name" title="${escapeHtml(lbl)}">${escapeHtml(lbl)}</div>
                     <div class="folder-sub">${count} שיעורים</div>
                 </div>
+                <button type="button" class="btn-icon-subtle" onclick="event.stopPropagation(); editAllRecorderNames('${encodeURIComponent(lbl).replace(/'/g, "%27")}')" title="שנה שם מקלט לכל השיעורים בתיקייה זו" style="background:none; border:none; cursor:pointer; font-size:0.85rem; padding: 2px 6px; opacity: 0.65;" onmouseover="this.style.opacity='1'" onmouseout="this.style.opacity='0.65'">✏️</button>
             </div>
         `;
     });
@@ -1960,8 +1966,8 @@ async function editRecorderName(encodedFilename, currentLabel) {
             }
             renderPendingFolders();
             renderPendingLessons();
-            // Background sync from server to ensure perfect alignment
-            loadPendingLessons();
+            // Background sync from server to ensure perfect alignment without flickering
+            await loadPendingLessons(true);
         }
     } catch (e) {
         alert("שגיאה בעדכון שם המקלט: " + e.message);
@@ -1998,8 +2004,8 @@ async function editAllRecorderNames(encodedLabel) {
             }
             renderPendingFolders();
             renderPendingLessons();
-            // Background sync from server to ensure perfect alignment
-            loadPendingLessons();
+            // Background sync from server to ensure perfect alignment without flickering
+            await loadPendingLessons(true);
         }
     } catch (e) {
         alert("שגיאה בעדכון שם המקלט: " + e.message);

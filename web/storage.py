@@ -39,11 +39,22 @@ def save_recorder_alias(old_label: str, new_label: str):
     if not old_label or not new_label:
         return
     aliases = get_recorder_aliases()
-    clean_new = new_label.strip()
+    clean_new = clean_user_recorder_label(new_label) if 'clean_user_recorder_label' in globals() else str(new_label).strip()
+    
     aliases[str(old_label).strip()] = clean_new
     dec = decode_raw_label(old_label)
     if dec:
         aliases[dec] = clean_new
+    norm = normalize_recorder_label(old_label)
+    if norm:
+        aliases[norm] = clean_new
+    
+    num_match = re.search(r'(\d+)', str(old_label))
+    if num_match:
+        num = num_match.group(1)
+        aliases[num] = clean_new
+        aliases[f"מקלט {num}"] = clean_new
+
     _RECORDER_ALIASES_CACHE = aliases
     try:
         RECORDER_ALIASES_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -111,6 +122,31 @@ def decode_raw_label(raw_label: Optional[str]) -> str:
     # Clean escaped spaces or backslashes like '\ 4' or '4\'
     s = s.replace('\\', ' ')
     s = re.sub(r'\s+', ' ', s).strip()
+    return s
+
+def clean_user_recorder_label(raw_label: Optional[str]) -> str:
+    """
+    Cleans a recorder name explicitly entered by the user.
+    - Pure numbers like '4' or '04' -> 'מקלט 4'
+    - 'RECORDER 4', 'REC 4' -> 'מקלט 4'
+    - Single Hebrew letter like 'א' -> 'מקלט א'
+    - Otherwise preserves the user's exact input (e.g. 'בית מדרש', 'מדברה', 'מקלט מדברה').
+    """
+    if not raw_label:
+        return "מקלט 1"
+    s = decode_raw_label(str(raw_label).strip())
+    # Pure number
+    m_num = re.fullmatch(r'0*([1-9][0-9]*)', s)
+    if m_num:
+        return f"מקלט {m_num.group(1)}"
+    # English RECORDER pattern
+    m_eng = re.search(r'(?:RECORDER|MIKLET|MEKALET|REC|DOK|USB)[\s_-]*([0-9]+|[a-zA-Z]|א-ת)', s, re.IGNORECASE)
+    if m_eng:
+        val = m_eng.group(1).strip()
+        return f"מקלט {val}"
+    # Single Hebrew letter
+    if len(s) == 1 and ('֐' <= s <= '׿'):
+        return f"מקלט {s}"
     return s
 
 def normalize_recorder_label(raw_label: Optional[str]) -> Optional[str]:
@@ -253,10 +289,134 @@ def set_recorder_source(filename: str, source_label: str):
     except Exception:
         pass
 
+def migrate_recorder_folder_on_disk(old_label: str, new_label: str):
+    """
+    Automatically renames/migrates recorder folders on disk in 'שיעורי השבוע' 
+    and local staging buffers whenever a recorder is renamed or edited.
+    Moves all audio files from old folder(s) to the new folder and cleans up empty folders.
+    """
+    if not old_label or not new_label or str(old_label).strip() == str(new_label).strip():
+        return
+
+    clean_new = clean_user_recorder_label(new_label)
+    norm_old = normalize_recorder_label(old_label) or str(old_label).strip()
+
+    # Collect old variants
+    old_variants = set()
+    for raw in [old_label, norm_old, decode_raw_label(old_label)]:
+        if raw:
+            r_str = str(raw).strip()
+            old_variants.add(r_str)
+            old_variants.add(r_str.lower())
+    num_m = re.search(r'(\d+)', str(old_label))
+    if num_m:
+        old_variants.add(num_m.group(1))
+        old_variants.add(f"מקלט {num_m.group(1)}")
+
+    dirs_to_check = []
+    try:
+        from core.watcher import get_sorting_dir
+        s_dir = get_sorting_dir()
+        if s_dir and s_dir.exists():
+            dirs_to_check.append(s_dir)
+    except Exception:
+        pass
+    if config.LOCAL_STAGING_DIR.exists() and config.LOCAL_STAGING_DIR not in dirs_to_check:
+        dirs_to_check.append(config.LOCAL_STAGING_DIR)
+    if config.NETWORK_TARGET_DIR.exists() and config.NETWORK_TARGET_DIR not in dirs_to_check:
+        dirs_to_check.append(config.NETWORK_TARGET_DIR)
+
+    for base_dir in dirs_to_check:
+        try:
+            target_new_dir = base_dir / clean_new
+
+            # 1. Scan for matching existing subdirectories to migrate
+            with os.scandir(str(base_dir)) as it:
+                for entry in list(it):
+                    if entry.is_dir() and not entry.name.startswith("."):
+                        entry_norm = normalize_recorder_label(entry.name) or entry.name
+                        entry_dec = decode_raw_label(entry.name)
+                        is_match = (
+                            entry.name in old_variants or
+                            entry.name.lower() in old_variants or
+                            entry_norm in old_variants or
+                            entry_dec in old_variants or
+                            entry_norm == norm_old or
+                            entry_dec == norm_old
+                        )
+                        if is_match and entry.name != clean_new:
+                            old_dir = Path(entry.path)
+                            print(f"[Recorder Migration] Moving folder {old_dir.name} -> {clean_new}...")
+                            
+                            # If target folder doesn't exist yet, rename directly (instantaneous)
+                            if not target_new_dir.exists():
+                                try:
+                                    os.rename(str(old_dir), str(target_new_dir))
+                                    print(f"[Recorder Migration] ✓ Direct folder rename successful: {old_dir.name} -> {clean_new}")
+                                    continue
+                                except Exception:
+                                    target_new_dir.mkdir(parents=True, exist_ok=True)
+                            else:
+                                target_new_dir.mkdir(parents=True, exist_ok=True)
+
+                            # If target already existed, move files inside and remove old folder
+                            with os.scandir(str(old_dir)) as sub_it:
+                                for sub_item in sub_it:
+                                    if sub_item.is_file():
+                                        dest_file = target_new_dir / sub_item.name
+                                        if sub_item.path != str(dest_file):
+                                            try:
+                                                os.replace(sub_item.path, str(dest_file))
+                                            except Exception as e:
+                                                print(f"[Recorder Migration Error] {sub_item.name}: {e}")
+                            try:
+                                for rem in os.scandir(str(old_dir)):
+                                    if rem.is_file():
+                                        try:
+                                            os.remove(rem.path)
+                                        except Exception:
+                                            pass
+                                old_dir.rmdir()
+                                print(f"[Recorder Migration] Removed old folder: {old_dir.name}")
+                            except Exception:
+                                pass
+
+            # 2. Check for loose files in root that belonged to this recorder
+            target_new_dir.mkdir(parents=True, exist_ok=True)
+            sources = get_recorder_sources()
+            sources_modified = False
+            with os.scandir(str(base_dir)) as it:
+                for entry in it:
+                    if entry.is_file() and entry.name.lower().endswith(tuple(config.AUDIO_EXTENSIONS)):
+                        rec = sources.get(entry.name)
+                        rec_norm = normalize_recorder_label(rec) if rec else None
+                        if rec and (rec in old_variants or rec_norm in old_variants or rec_norm == norm_old):
+                            dest_file = target_new_dir / entry.name
+                            try:
+                                os.replace(entry.path, str(dest_file))
+                                sources[entry.name] = clean_new
+                                sources_modified = True
+                            except Exception:
+                                pass
+            if sources_modified:
+                global _RECORDER_SOURCES_CACHE
+                _RECORDER_SOURCES_CACHE = sources
+                try:
+                    with open(RECORDER_SOURCES_FILE, "w", encoding="utf-8") as fw:
+                        json.dump(sources, fw, ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"[Recorder Migration Error in {base_dir}]: {e}")
+
 def set_all_recorders_source(old_label: str, new_label: str):
     global _RECORDER_SOURCES_CACHE
-    clean_new = normalize_recorder_label(new_label) or new_label.strip()
+    clean_new = clean_user_recorder_label(new_label)
     save_recorder_alias(old_label, clean_new)
+
+    # Migrate physical folders and files on disk
+    migrate_recorder_folder_on_disk(old_label, clean_new)
+
     sources = get_recorder_sources()
     norm_old = normalize_recorder_label(old_label) or old_label.strip()
     norm_new = clean_new
