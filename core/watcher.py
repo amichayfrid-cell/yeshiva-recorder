@@ -3,7 +3,7 @@ import time
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import config
 from core.hebrew_date import (
@@ -60,7 +60,8 @@ def generate_timestamp_filename(file_dt: datetime, original_extension: str = ".m
 
 def sync_local_staging_to_network() -> None:
     """
-    If central network share is online, flushes any local staging files to the network share.
+    If central network share is online, flushes any local staging files to the network share,
+    organizing each into its respective recorder folder on the network share.
     """
     if not config.NETWORK_TARGET_DIR.exists():
         return
@@ -69,24 +70,37 @@ def sync_local_staging_to_network() -> None:
     if not staging_dir.exists():
         return
 
-    for file_path in staging_dir.iterdir():
-        if file_path.is_file() and file_path.suffix.lower() in SUPPORTED_EXTENSIONS:
-            try:
-                unique_dest = get_unique_filepath(config.NETWORK_TARGET_DIR, file_path.name)
-                print(f"[Sync] Network online! Syncing {file_path.name} to central server...")
-                safe_move(str(file_path), unique_dest)
-                print(f"[Sync] ✓ Verified & transferred to central server: {unique_dest.name}")
-            except Exception as e:
-                print(f"[Sync] Error syncing {file_path.name} to network: {e}")
+    from web import storage
+    for root, _, files in os.walk(str(staging_dir)):
+        for fname in files:
+            file_path = Path(root) / fname
+            if file_path.is_file() and file_path.suffix.lower() in SUPPORTED_EXTENSIONS:
+                try:
+                    rec_name = None
+                    if Path(root).resolve() != staging_dir.resolve():
+                        rec_name = Path(root).name
+                    if not rec_name:
+                        rec_name = storage.get_recorder_source(fname, filepath=file_path)
+                    norm_rec = storage.normalize_recorder_label(rec_name) or rec_name or "מקלט 1"
+                    
+                    target_sub_dir = config.NETWORK_TARGET_DIR / norm_rec
+                    target_sub_dir.mkdir(parents=True, exist_ok=True)
+                    unique_dest = get_unique_filepath(target_sub_dir, file_path.name)
+                    print(f"[Sync] Network online! Syncing {file_path.name} to {norm_rec} on central server...")
+                    safe_move(str(file_path), unique_dest)
+                    storage.set_recorder_source(unique_dest.name, norm_rec)
+                    print(f"[Sync] ✓ Verified & transferred: {unique_dest}")
+                except Exception as e:
+                    print(f"[Sync] Error syncing {file_path.name} to network: {e}")
 
 def process_single_audio_file(filepath: Path) -> Path:
-    """
+    r"""
     Executes a verified, double-step pipeline on a single audio file:
     1. Extracts original recording timestamp and Hebrew date.
-    2. Generates filename in format: '(תאריך עברי) שעה-דקה.mp3'.
-    3. Resolves target: Network Share (\\mdserver\שיעורי שמע\שיעורים למיון) or Local Staging.
-    4. Safely moves with SHA-256 integrity verification.
-    5. Deletes local copy only upon 100% verified match in target.
+    2. Identifies recorder and organizes into recorder subfolder.
+    3. Generates filename in format: '(תאריך עברי) שעה.דקה.mp3'.
+    4. Resolves target: Network Share (\\mdserver\שיעורי שמע\שיעורי השבוע\<מקלט>) or Local Staging.
+    5. Safely moves with SHA-256 integrity verification.
     6. Logs to history.
     """
     start_time = time.time()
@@ -100,24 +114,37 @@ def process_single_audio_file(filepath: Path) -> Path:
     print(f"[Pipeline] Processing file: {original_name}")
     print(f"[Pipeline] Original recording time: {file_dt.strftime('%H:%M')} ({hebrew_date_str})")
 
-    # Generate filename: '(תאריך עברי) HH.MM.mp3'
-    target_filename = generate_timestamp_filename(file_dt, original_extension=ext, hebrew_date=hebrew_date_str)
-    target_dir = config.get_final_target_dir()
-    unique_target_path = get_unique_filepath(target_dir, target_filename)
-
-    is_network = (target_dir == config.NETWORK_TARGET_DIR)
-    target_label = "🏢 Central File Server (mdserver)" if is_network else "💾 Local Staging Buffer"
-    print(f"[Pipeline] Destination: {target_label} -> {unique_target_path.name}")
-
     # Check source recorder label
     recorder_source = None
     try:
         from web import storage
         recorder_source = storage.get_recorder_source(original_name, filepath=filepath)
+        if recorder_source:
+            norm_rec = storage.normalize_recorder_label(recorder_source)
+            if norm_rec:
+                recorder_source = norm_rec
     except Exception:
         pass
-    if recorder_source:
-        print(f"[Pipeline] 🎙️ Recorder identified: {recorder_source}")
+    if not recorder_source:
+        recorder_source = "מקלט 1"
+    print(f"[Pipeline] 🎙️ Recorder identified: {recorder_source}")
+
+    # Generate filename: '(תאריך עברי) HH.MM.mp3'
+    target_filename = generate_timestamp_filename(file_dt, original_extension=ext, hebrew_date=hebrew_date_str)
+    base_target_dir = config.get_final_target_dir()
+
+    # Subdivide target_dir by recorder subfolder: e.g. /mnt/yeshiva_share/שיעורי השבוע/מקלט 4/
+    target_dir = base_target_dir / recorder_source
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        target_dir = base_target_dir
+
+    unique_target_path = get_unique_filepath(target_dir, target_filename)
+
+    is_network = (base_target_dir == config.NETWORK_TARGET_DIR)
+    target_label = "🏢 Central File Server (mdserver)" if is_network else "💾 Local Staging Buffer"
+    print(f"[Pipeline] Destination: {target_label} ({target_dir.name}) -> {unique_target_path.name}")
 
     # Embed initial ID3 tags before move
     metadata = {

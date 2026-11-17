@@ -527,7 +527,7 @@ def list_pending_lessons(request: Request):
     for target_dir, source_key, source_label, source_badge_class in scan_sources:
         if not target_dir.exists():
             continue
-        entries = _fast_scan_dir_audio(target_dir, recursive=(source_key == "upload"), max_depth=2)
+        entries = _fast_scan_dir_audio(target_dir, recursive=True, max_depth=2)
 
         for f, st in entries:
             try:
@@ -565,12 +565,36 @@ def list_pending_lessons(request: Request):
 
                 custom_label = source_label
                 if source_key == "recorder":
-                    rec = storage.get_recorder_source(curr_fn, filepath=curr_path)
-                    norm_rec = storage.normalize_recorder_label(rec) if rec else None
-                    if norm_rec:
-                        custom_label = norm_rec
-                    elif rec and rec not in ("מקלט שמע", "מקלט O", "O"):
-                        custom_label = rec
+                    # 1. If file is already inside a recorder subfolder (e.g. שיעורי השבוע/מקלט 4/(...))
+                    is_subfolder = (f.parent.resolve() != target_dir.resolve())
+                    if is_subfolder:
+                        sub_name = f.parent.name
+                        norm_sub = storage.normalize_recorder_label(sub_name) or sub_name
+                        custom_label = norm_sub
+                        storage.set_recorder_source(curr_fn, norm_sub)
+                    else:
+                        # 2. File is loose in the root of שיעורי השבוע -> identify recorder and organize into subfolder
+                        rec = storage.get_recorder_source(curr_fn, filepath=curr_path)
+                        norm_rec = storage.normalize_recorder_label(rec) if rec else None
+                        if norm_rec:
+                            custom_label = norm_rec
+                        elif rec and rec not in ("מקלט שמע", "מקלט O", "O"):
+                            custom_label = rec
+                        else:
+                            custom_label = "מקלט 1"
+
+                        # Move loose file into its dedicated recorder folder
+                        try:
+                            rec_sub_dir = target_dir / custom_label
+                            rec_sub_dir.mkdir(parents=True, exist_ok=True)
+                            dest_file = rec_sub_dir / curr_fn
+                            if curr_path.resolve() != dest_file.resolve():
+                                os.replace(str(curr_path), str(dest_file))
+                                os.utime(str(dest_file), (st.st_atime, st.st_mtime))
+                                curr_path = dest_file
+                                storage.set_recorder_source(curr_fn, custom_label)
+                        except Exception:
+                            pass
                 
                 lessons.append({
                     "filename": curr_fn,
@@ -619,14 +643,44 @@ def set_recorder_source(
     if not clean_label:
         clean_label = "מקלט 1"
 
+    sorting_dir = get_sorting_dir()
     if clean_fn:
         storage.set_recorder_source(clean_fn, clean_label)
+        try:
+            curr_f = locate_lesson_file(clean_fn)
+            if curr_f and curr_f.is_file():
+                dest_dir = sorting_dir / clean_label
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest_path = dest_dir / curr_f.name
+                if curr_f.resolve() != dest_path.resolve():
+                    os.replace(str(curr_f), str(dest_path))
+        except Exception:
+            pass
 
     is_update_all = str(update_all).lower() in ("true", "1", "yes")
     if is_update_all:
         storage.set_all_recorders_source(old_label or "מקלט שמע", clean_label)
         if old_label and old_label != "מקלט שמע":
             storage.set_all_recorders_source("מקלט שמע", clean_label)
+
+        # Move folder and contents on disk
+        if old_label:
+            norm_old = storage.normalize_recorder_label(old_label) or old_label
+            for cand in set([old_label, norm_old]):
+                old_dir = sorting_dir / cand
+                new_dir = sorting_dir / clean_label
+                if old_dir.exists() and old_dir.is_dir() and old_dir.resolve() != new_dir.resolve():
+                    try:
+                        new_dir.mkdir(parents=True, exist_ok=True)
+                        for item in os.scandir(str(old_dir)):
+                            if item.is_file():
+                                os.replace(item.path, str(new_dir / item.name))
+                        try:
+                            old_dir.rmdir()
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
 
     invalidate_pending_lessons_cache()
     return JSONResponse({"status": "success", "filename": clean_fn, "recorder_label": clean_label})
@@ -1099,6 +1153,22 @@ def locate_lesson_file(
                     _FILE_LOCATION_CACHE[clean_fn] = found
                     _FILE_LOCATION_CACHE[fn_key] = found
                     return found
+                elif entry.is_dir() and not entry.name.startswith("."):
+                    sub_cand = Path(entry.path) / clean_fn
+                    if sub_cand.is_file():
+                        _FILE_LOCATION_CACHE[clean_fn] = sub_cand
+                        _FILE_LOCATION_CACHE[fn_key] = sub_cand
+                        return sub_cand
+                    try:
+                        with os.scandir(entry.path) as sub_it:
+                            for sub_entry in sub_it:
+                                if sub_entry.is_file() and hebrew_keys_match(sub_entry.name, clean_fn):
+                                    found = Path(sub_entry.path)
+                                    _FILE_LOCATION_CACHE[clean_fn] = found
+                                    _FILE_LOCATION_CACHE[fn_key] = found
+                                    return found
+                    except OSError:
+                        pass
     except OSError:
         pass
 
