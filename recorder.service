@@ -1,20 +1,20 @@
 [Unit]
-Description=Torah Recording Auto Classifier Service (ivrit-ai + Gemma)
-After=network.target ollama.service
-Wants=ollama.service
+Description=Yeshiva Audio Recorder Auto USB Ingestion & Watcher Service
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-# Update User and WorkingDirectory to match your actual server environment
-User=amichay
-WorkingDirectory=/opt/yeshiva-recorder
-ExecStart=/usr/bin/python3 main.py
+User=lessons
+WorkingDirectory=/home/lessons/yeshiva-recorder
+ExecStart=/home/lessons/yeshiva-recorder/venv/bin/python main.py
 Restart=always
-RestartSec=5
+RestartSec=3
+TimeoutStopSec=10
 StandardOutput=journal
 StandardError=journal
 Environment=PYTHONUNBUFFERED=1
-Environment=HF_TOKEN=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
 
 [Install]
 WantedBy=multi-user.target

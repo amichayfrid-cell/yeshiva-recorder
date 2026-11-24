@@ -1,8 +1,11 @@
 import os
+import re
 import sys
+import json
 import time
+import shutil
 from pathlib import Path
-from typing import List, Set, Optional
+from typing import List, Set, Optional, Dict
 
 import config
 from core.file_manager import calculate_sha256, safe_move, get_unique_filepath
@@ -30,28 +33,90 @@ def decode_hebrew_filename(filename: str) -> str:
         pass
     return filename
 
-def auto_mount_linux_usb():
+def _cleanup_stale_usb_mounts():
+    """Unmounts and removes orphaned /media/usb_* directories whose device disappeared."""
+    if sys.platform.startswith("win"):
+        return
+    media_dir = Path("/media")
+    if not media_dir.exists():
+        return
+    try:
+        for entry in media_dir.iterdir():
+            if entry.is_dir() and entry.name.startswith("usb_"):
+                dev_name = entry.name[len("usb_"):]
+                dev_path = Path(f"/dev/{dev_name}")
+                if not dev_path.exists():
+                    try:
+                        subprocess.run(["sudo", "umount", "-l", str(entry)], capture_output=True, timeout=3)
+                        subprocess.run(["sudo", "rmdir", str(entry)], capture_output=True, timeout=3)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
 
+def auto_mount_linux_usb():
     """
     On headless Linux servers (where USB drives aren't auto-mounted by a GUI),
-    scans for unmounted USB block devices (/dev/sd[b-z][1-9]) and mounts them to /media/usb_sdX.
+    scans for unmounted removable/USB block devices (via lsblk + fallback glob)
+    and mounts them to /media/usb_<dev>.
     """
     if sys.platform.startswith("win"):
         return
 
-    sd_partitions = glob.glob("/dev/sd[b-z][1-9]")
-    for dev in sd_partitions:
+    _cleanup_stale_usb_mounts()
+
+    candidate_devs: List[str] = []
+    # 1. Primary detection via lsblk: catches /dev/sda1 (when boot is NVMe), partitions, and raw superfloppy /dev/sdX
+    try:
+        res = subprocess.run(
+            ["lsblk", "-J", "-o", "NAME,RM,TYPE,MOUNTPOINT,FSTYPE,TRAN"],
+            capture_output=True, text=True, timeout=5
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            def _collect(nodes, parent_is_usb=False):
+                for node in nodes or []:
+                    name = node.get("NAME") or node.get("name")
+                    rm = str(node.get("RM") if "RM" in node else node.get("rm", "")).lower() in ("1", "true")
+                    tran = (node.get("TRAN") or node.get("tran") or "").lower()
+                    ntype = (node.get("TYPE") or node.get("type") or "").lower()
+                    mp = node.get("MOUNTPOINT") or node.get("mountpoint")
+                    fstype = (node.get("FSTYPE") or node.get("fstype") or "").lower()
+                    children = node.get("children") or []
+                    is_usb = parent_is_usb or rm or (tran == "usb")
+                    if children:
+                        _collect(children, is_usb)
+                    elif is_usb and name and not mp and ntype in ("part", "disk"):
+                        if fstype in ("", "vfat", "fat", "fat32", "fat16", "exfat", "msdos", "ntfs"):
+                            candidate_devs.append(f"/dev/{name}")
+            _collect(data.get("blockdevices", []))
+    except Exception:
+        pass
+
+    # 2. Fallback glob in case lsblk JSON failed
+    if not candidate_devs:
+        candidate_devs = glob.glob("/dev/sd[a-z][0-9]*")
+
+    for dev in candidate_devs:
         try:
-            # Check if device is already mounted
-            res = subprocess.run(["findmnt", "-n", "-o", "TARGET", dev], capture_output=True, text=True)
+            # Skip root filesystem device just in case
+            res = subprocess.run(["findmnt", "-n", "-o", "TARGET", dev], capture_output=True, text=True, timeout=3)
             if res.stdout.strip():
                 continue  # Already mounted
 
             # Try to auto-mount to /media/usb_<partition_name> with full permissions & Hebrew UTF-8 support
             mount_point = Path(f"/media/usb_{Path(dev).name}")
-            subprocess.run(["sudo", "mkdir", "-p", str(mount_point)], capture_output=True, text=True)
-            subprocess.run(["sudo", "mount", "-o", "umask=000,iocharset=utf8,codepage=862", dev, str(mount_point)], capture_output=True, text=True)
-
+            subprocess.run(["sudo", "mkdir", "-p", str(mount_point)], capture_output=True, text=True, timeout=3)
+            mnt_res = subprocess.run(
+                ["sudo", "mount", "-o", "umask=000,iocharset=utf8,codepage=862", dev, str(mount_point)],
+                capture_output=True, text=True, timeout=5
+            )
+            if mnt_res.returncode != 0:
+                # Retry without codepage (e.g. exFAT / NTFS)
+                subprocess.run(
+                    ["sudo", "mount", "-o", "umask=000", dev, str(mount_point)],
+                    capture_output=True, text=True, timeout=5
+                )
         except Exception:
             pass
 
@@ -406,34 +471,55 @@ def scan_and_ingest_path(
     Automatically detects the recorder's specific name (e.g. 'מקלט 4') and attaches it to all files.
     """
     ingested_files = []
-    if not drive_path.exists():
-        print(f"[USB Ingest] Path does not exist: {drive_path}")
+    try:
+        if not drive_path.exists():
+            print(f"[USB Ingest] Path does not exist: {drive_path}")
+            return ingested_files
+    except OSError as e:
+        print(f"[USB Ingest] Drive not ready ({drive_path}): {e}")
         return ingested_files
 
     rec_label = recorder_name or get_drive_label(drive_path)
     print(f"\n[USB Ingest] Scanning drive/folder: {drive_path} (🎙️ {rec_label})...")
-    for root, _, files in os.walk(drive_path):
-        for file in files:
-            ext = Path(file).suffix.lower()
-            if ext in config.USB_AUDIO_EXTENSIONS:
-                file_path = Path(root) / file
-                # Skip hidden/system files
-                if file.startswith("."):
-                    continue
-                
-                clean_name = decode_hebrew_filename(file)
-                res = copy_and_verify_from_usb(
-                    file_path, 
-                    target_dir, 
-                    delete_source, 
-                    target_name=clean_name,
-                    recorder_name=rec_label
-                )
-                if res:
-                    ingested_files.append(res)
+    try:
+        for root, _, files in os.walk(drive_path, onerror=lambda err: print(f"[USB Ingest] Walk warning: {err}")):
+            for file in files:
+                try:
+                    ext = Path(file).suffix.lower()
+                    if ext in config.USB_AUDIO_EXTENSIONS:
+                        file_path = Path(root) / file
+                        # Skip hidden/system files
+                        if file.startswith("."):
+                            continue
+
+                        clean_name = decode_hebrew_filename(file)
+                        res = copy_and_verify_from_usb(
+                            file_path,
+                            target_dir,
+                            delete_source,
+                            target_name=clean_name,
+                            recorder_name=rec_label
+                        )
+                        if res:
+                            ingested_files.append(res)
+                except Exception as file_err:
+                    print(f"[USB Ingest] Error handling {file}: {file_err}")
+    except Exception as walk_err:
+        print(f"[USB Ingest] Drive scan interrupted ({drive_path}): {walk_err}")
 
     print(f"[USB Ingest] Ingestion complete: {len(ingested_files)} file(s) ingested from {drive_path.name} ({rec_label}).")
     return ingested_files
+
+def _drive_has_audio(drive_path: Path) -> bool:
+    """Quickly checks if any supported non-hidden audio file remains on a connected USB drive."""
+    try:
+        for root, _, files in os.walk(drive_path):
+            for file in files:
+                if not file.startswith(".") and Path(file).suffix.lower() in config.USB_AUDIO_EXTENSIONS:
+                    return True
+    except Exception:
+        pass
+    return False
 
 def start_usb_daemon(
     poll_interval: float = config.USB_POLL_INTERVAL_SEC,
@@ -441,6 +527,7 @@ def start_usb_daemon(
 ) -> None:
     """
     Continuous background daemon monitoring for USB insertions.
+    Never exits on transient device/IO errors and periodically retries drives that still have files.
     """
     print("=" * 60)
     print("[*] USB Ingestion Daemon is ACTIVE")
@@ -450,19 +537,50 @@ def start_usb_daemon(
     print("=" * 60)
 
     known_drives: Set[Path] = set()
+    last_scan_ts: Dict[Path, float] = {}
+    rescan_interval = 30.0  # Retry still-connected drives with remaining files every 30s
 
     try:
         while True:
-            current_drives = set(get_removable_mounts())
-            # Find newly attached drives
-            new_drives = current_drives - known_drives
-            for drive in new_drives:
-                print(f"\n[USB Ingest] 🔌 New USB Device detected: {drive}")
-                # Wait briefly for drive to settle
-                time.sleep(1.0)
-                scan_and_ingest_path(drive, delete_source=delete_source)
+            try:
+                current_drives = set(get_removable_mounts())
+                now = time.time()
 
-            known_drives = current_drives
+                # Remove unplugged drives from tracking
+                for removed in list(last_scan_ts.keys()):
+                    if removed not in current_drives:
+                        last_scan_ts.pop(removed, None)
+
+                # Newly plugged drives
+                new_drives = current_drives - known_drives
+                for drive in new_drives:
+                    try:
+                        print(f"\n[USB Ingest] 🔌 New USB Device detected: {drive}")
+                        # Wait briefly for drive filesystem to settle
+                        time.sleep(1.5)
+                        scan_and_ingest_path(drive, delete_source=delete_source)
+                        last_scan_ts[drive] = time.time()
+                    except Exception as e:
+                        print(f"[USB Ingest] Error scanning new drive {drive}: {e}")
+                        last_scan_ts[drive] = time.time()
+
+                # Retry connected drives if files were missed/busy during initial plug-in
+                for drive in current_drives & known_drives:
+                    if (now - last_scan_ts.get(drive, 0.0)) >= rescan_interval:
+                        last_scan_ts[drive] = now
+                        if _drive_has_audio(drive):
+                            try:
+                                print(f"\n[USB Ingest] 🔁 Retrying remaining files on {drive}...")
+                                scan_and_ingest_path(drive, delete_source=delete_source)
+                            except Exception as e:
+                                print(f"[USB Ingest] Retry error on {drive}: {e}")
+
+                known_drives = current_drives
+            except KeyboardInterrupt:
+                raise
+            except Exception as loop_err:
+                print(f"[USB Ingest] Loop error recovered: {loop_err}")
+
             time.sleep(poll_interval)
     except KeyboardInterrupt:
         print("\n[USB Ingest] Daemon stopped by user.")

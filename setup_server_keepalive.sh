@@ -21,15 +21,48 @@ gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null || true
 echo "==> [KeepAlive] Disabling WiFi power savings..."
 sudo sed -i 's/wifi.powersave = 3/wifi.powersave = 2/' /etc/NetworkManager/conf.d/default-wifi-powersave-on.conf 2>/dev/null || true
 
-echo "==> [KeepAlive] Enabling services on startup..."
+echo "==> [KeepAlive] Updating systemd service definitions (unlimited auto-restart & boot startup)..."
+CURRENT_DIR=$(pwd)
+CURRENT_USER=$(whoami)
+if [ -f "web.service" ]; then
+    sed -e "s|/home/lessons/yeshiva-recorder|${CURRENT_DIR}|g" -e "s|User=lessons|User=${CURRENT_USER}|g" web.service | sudo tee /etc/systemd/system/web.service >/dev/null 2>&1 || true
+fi
+if [ -f "recorder.service" ]; then
+    sed -e "s|/home/lessons/yeshiva-recorder|${CURRENT_DIR}|g" -e "s|User=lessons|User=${CURRENT_USER}|g" recorder.service | sudo tee /etc/systemd/system/recorder.service >/dev/null 2>&1 || true
+fi
+sudo systemctl daemon-reload 2>/dev/null || true
+
+echo "==> [KeepAlive] Allowing passwordless USB mount/umount for ${CURRENT_USER} (headless USB auto-ingest)..."
+SUDOERS_TMP="/tmp/yeshiva-usb-mount.tmp"
+cat <<EOF > "$SUDOERS_TMP"
+${CURRENT_USER} ALL=(ALL) NOPASSWD: /usr/bin/mount, /bin/mount, /usr/bin/umount, /bin/umount, /usr/bin/mkdir, /bin/mkdir, /usr/bin/rmdir, /bin/rmdir
+EOF
+if sudo visudo -cf "$SUDOERS_TMP" >/dev/null 2>&1; then
+    sudo mv "$SUDOERS_TMP" /etc/sudoers.d/yeshiva-usb-mount
+    sudo chmod 440 /etc/sudoers.d/yeshiva-usb-mount
+else
+    rm -f "$SUDOERS_TMP"
+fi
+
+echo "==> [KeepAlive] Ensuring 2GB swap file exists to prevent OOM crashes..."
+if [ -z "$(swapon --show 2>/dev/null)" ] && [ ! -f /swapfile ]; then
+    sudo fallocate -l 2G /swapfile 2>/dev/null || sudo dd if=/dev/zero of=/swapfile bs=1M count=2048 2>/dev/null || true
+    sudo chmod 600 /swapfile 2>/dev/null || true
+    sudo mkswap /swapfile 2>/dev/null || true
+    sudo swapon /swapfile 2>/dev/null || true
+    echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab >/dev/null 2>&1 || true
+fi
+
+echo "==> [KeepAlive] Enabling and starting services on startup..."
 sudo systemctl enable web.service 2>/dev/null || true
 sudo systemctl enable recorder.service 2>/dev/null || true
+sudo systemctl start recorder.service 2>/dev/null || true
 
-echo "==> [KeepAlive] Ensuring mammoth is installed for in-browser Word rendering..."
+echo "==> [KeepAlive] Ensuring Python dependencies (psutil, mammoth) are installed..."
 if [ -d "venv" ]; then
-    venv/bin/pip install mammoth 2>/dev/null || true
+    venv/bin/pip install -q psutil mammoth 2>/dev/null || true
 elif command -v pip &>/dev/null; then
-    pip install mammoth 2>/dev/null || true
+    pip install -q psutil mammoth 2>/dev/null || true
 fi
 
 echo "==> [KeepAlive] Ensuring ffmpeg is installed for audio transcoding..."
@@ -48,9 +81,11 @@ if [ -f "/etc/yeshiva_smb.cred" ]; then
     fi
     echo "==> [KeepAlive] Detected SMB Server host: $SMB_SERVER"
     
-    # 2. Update /etc/fstab with correct \\040 space escape
+    # 2. Update /etc/fstab with soft mount & timeout so SMB disconnects never hang processes
     sudo sed -i '/yeshiva_upload/d' /etc/fstab 2>/dev/null || true
-    echo "//$SMB_SERVER/העלאת\040שיעורים /mnt/yeshiva_upload cifs credentials=/etc/yeshiva_smb.cred,iocharset=utf8,file_mode=0777,dir_mode=0777,vers=3.0,nofail,x-systemd.automount 0 0" | sudo tee -a /etc/fstab >/dev/null 2>&1 || true
+    echo "//$SMB_SERVER/העלאת\040שיעורים /mnt/yeshiva_upload cifs credentials=/etc/yeshiva_smb.cred,iocharset=utf8,file_mode=0777,dir_mode=0777,vers=3.0,soft,timeo=50,nofail,x-systemd.automount 0 0" | sudo tee -a /etc/fstab >/dev/null 2>&1 || true
+    sudo sed -i '/yeshiva_share/ s/,vers=3.0,/,vers=3.0,soft,timeo=50,/' /etc/fstab 2>/dev/null || true
+    sudo sed -i '/yeshiva_share/ s/soft,timeo=50,soft,timeo=50,/soft,timeo=50,/' /etc/fstab 2>/dev/null || true
     sudo systemctl daemon-reload 2>/dev/null || true
     
     # 3. Mount if not currently mounted

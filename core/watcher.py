@@ -63,7 +63,10 @@ def sync_local_staging_to_network() -> None:
     If central network share is online, flushes any local staging files to the network share,
     organizing each into its respective recorder folder on the network share.
     """
-    if not config.NETWORK_TARGET_DIR.exists():
+    try:
+        if not config.is_network_share_mounted() or not config.NETWORK_TARGET_DIR.exists():
+            return
+    except Exception:
         return
 
     staging_dir = config.LOCAL_STAGING_DIR
@@ -232,31 +235,48 @@ def cleanup_incomplete_transfers() -> int:
         print(f"[Cleanup] Removed {cleaned} orphaned temporary .part transfer file(s).")
     return cleaned
 
+_FAILED_FILES_RETRY: dict = {}
+
 def process_inbox() -> List[Path]:
     """
     Scans incoming/ once and processes all available audio files.
     Also syncs any offline staging files to the network share.
+    Resilient per-file error handling ensures one bad file never crashes the service.
     """
     # 1. Sync any local buffer files if network is available
-    sync_local_staging_to_network()
+    try:
+        sync_local_staging_to_network()
+    except Exception as e:
+        print(f"[Sync] Warning during staging sync: {e}")
 
     # 2. Process incoming files
     processed_files = []
     if not config.INCOMING_DIR.exists():
         return processed_files
 
+    now = time.time()
     for file_path in config.INCOMING_DIR.iterdir():
         if file_path.name.startswith(".") or file_path.name.endswith(".part"):
             continue
         if file_path.is_file() and file_path.suffix.lower() in SUPPORTED_EXTENSIONS:
-            if is_file_ready(file_path):
-                res = process_single_audio_file(file_path)
-                processed_files.append(res)
+            retry_at = _FAILED_FILES_RETRY.get(str(file_path), 0.0)
+            if now < retry_at:
+                continue
+            try:
+                if is_file_ready(file_path):
+                    res = process_single_audio_file(file_path)
+                    _FAILED_FILES_RETRY.pop(str(file_path), None)
+                    processed_files.append(res)
+            except Exception as e:
+                print(f"[Watcher Error] Failed processing {file_path.name} (will retry in 60s): {e}")
+                _FAILED_FILES_RETRY[str(file_path)] = time.time() + 60.0
     return processed_files
 
 def start_watching(poll_interval: float = 2.0) -> None:
     """
     Continuous background daemon loop monitoring incoming/ and syncing to network.
+    Automatically monitors and restarts the USB daemon thread if it ever stops,
+    and catches unexpected loop exceptions so the service stays alive permanently.
     """
     print("=" * 60)
     print(f"[*] Double-Verification Ingestion Watcher is ACTIVE")
@@ -277,7 +297,16 @@ def start_watching(poll_interval: float = 2.0) -> None:
 
     try:
         while True:
-            process_inbox()
+            try:
+                if not usb_thread.is_alive():
+                    print("[Watcher] ⚠️ USB Ingestion Daemon stopped unexpectedly — restarting thread...")
+                    usb_thread = threading.Thread(target=start_usb_daemon, daemon=True)
+                    usb_thread.start()
+                process_inbox()
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                print(f"[Watcher] Loop error recovered: {e}")
             time.sleep(poll_interval)
     except KeyboardInterrupt:
         print("\n[Watcher] Stopped by user.")

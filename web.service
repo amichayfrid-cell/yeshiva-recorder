@@ -1,6 +1,8 @@
 [Unit]
 Description=Yeshiva Audio Recorder Web Management Dashboard
 After=network.target network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -8,7 +10,8 @@ User=lessons
 WorkingDirectory=/home/lessons/yeshiva-recorder
 ExecStart=/home/lessons/yeshiva-recorder/venv/bin/uvicorn web.server:app --host 0.0.0.0 --port 8000
 Restart=always
-RestartSec=5
+RestartSec=3
+TimeoutStopSec=10
 Environment=PYTHONUNBUFFERED=1
 Environment=ADMIN_PASSWORD=Audio8
 
