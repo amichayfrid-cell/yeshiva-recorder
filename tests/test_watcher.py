@@ -51,7 +51,7 @@ def test_process_single_audio_file_pipeline():
 
     assert not src.exists()
     assert final_path.exists()
-    assert final_path.parent == config.LOCAL_STAGING_DIR
+    assert final_path.parent == config.LOCAL_STAGING_DIR / "מקלט 3"
     assert final_path.name == f"({expected_heb}) 19.30.mp3"
     assert storage.get_recorder_source(final_path.name) == "מקלט 3"
     assert abs(final_path.stat().st_mtime - expected_dt.timestamp()) < 2.0
@@ -68,15 +68,16 @@ def test_process_single_audio_file_pipeline():
     assert history[0]["status"] == "in_local_staging"
 
 
-def test_sync_local_staging_to_network():
+def test_sync_local_staging_to_network(monkeypatch):
     config.NETWORK_TARGET_DIR.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "is_network_share_mounted", lambda: True)
     staged = config.LOCAL_STAGING_DIR / "(ד כסלו תשפז) 10.00.mp3"
     staged.write_bytes(make_valid_mp3_bytes())
 
     watcher.sync_local_staging_to_network()
 
     assert not staged.exists()
-    assert (config.NETWORK_TARGET_DIR / staged.name).exists()
+    assert (config.NETWORK_TARGET_DIR / "מקלט 1" / staged.name).exists()
 
 
 def test_cleanup_incomplete_transfers():

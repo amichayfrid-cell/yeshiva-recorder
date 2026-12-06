@@ -38,8 +38,8 @@ def reset_files(restore_original_names: bool = True, clear_history: bool = True)
         if not source_dir.exists():
             continue
         
-        for file_path in list(source_dir.iterdir()):
-            if file_path.is_file():
+        for file_path in list(source_dir.rglob("*")):
+            if file_path.is_file() and not file_path.name.startswith("."):
                 # Determine target filename (restore original if available)
                 orig_name = orig_map.get(file_path.name, file_path.name)
                 target_path = config.INCOMING_DIR / orig_name
