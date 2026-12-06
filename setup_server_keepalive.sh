@@ -39,6 +39,7 @@ ${CURRENT_USER} ALL=(ALL) NOPASSWD: /usr/bin/mount, /bin/mount, /usr/bin/umount,
 EOF
 if sudo visudo -cf "$SUDOERS_TMP" >/dev/null 2>&1; then
     sudo mv "$SUDOERS_TMP" /etc/sudoers.d/yeshiva-usb-mount
+    sudo chown root:root /etc/sudoers.d/yeshiva-usb-mount
     sudo chmod 440 /etc/sudoers.d/yeshiva-usb-mount
 else
     rm -f "$SUDOERS_TMP"
