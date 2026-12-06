@@ -155,7 +155,7 @@ def get_removable_mounts() -> List[Path]:
     return removable_paths
 
 
-def verify_audio_integrity(filepath: Path, expected_size: int) -> bool:
+def verify_audio_integrity(filepath: Path, expected_size: int, expected_ext: Optional[str] = None) -> bool:
     """
     Verifies that the transferred audio file is intact and not corrupted:
     1. File exists and size matches expected_size exactly.
@@ -177,7 +177,7 @@ def verify_audio_integrity(filepath: Path, expected_size: int) -> bool:
         if len(header) < 4:
             return False
 
-        ext = filepath.suffix.lower()
+        ext = (expected_ext if expected_ext else filepath.suffix).lower()
         if ext == ".mp3":
             # MP3 files start with ID3 tag or 0xFF sync frame
             if not (header.startswith(b"ID3") or header[0] == 0xFF):
@@ -218,17 +218,7 @@ def get_drive_label(drive_path: Path) -> str:
     # 1. Check for identifier files on the root of the USB drive
     try:
         if drive_path.exists() and drive_path.is_dir():
-            # Check for files like 'מקלט 4.txt', 'מקלט4.txt', 'recorder_4.txt'
-            for item in drive_path.iterdir():
-                if item.is_file():
-                    name_lower = item.name.lower()
-                    if name_lower.endswith((".txt", ".ini", ".id")):
-                        base_stem = item.stem
-                        normalized = storage.normalize_recorder_label(base_stem)
-                        if normalized:
-                            return normalized
-
-            # Check content of standard id files (e.g. recorder.txt)
+            # First check content of standard id files (e.g. recorder.txt)
             for id_filename in ["recorder.txt", "id.txt", "name.txt", "label.txt", "מקלט.txt", "device.txt"]:
                 id_file = drive_path / id_filename
                 if id_file.exists() and id_file.is_file():
@@ -243,6 +233,24 @@ def get_drive_label(drive_path: Path) -> str:
                                 return normalized
                     except Exception:
                         pass
+
+            # Then check explicit recorder identifier filenames like 'מקלט 4.txt', 'recorder_4.ini'
+            aliases = storage.get_recorder_aliases()
+            for item in drive_path.iterdir():
+                if item.is_file():
+                    name_lower = item.name.lower()
+                    if name_lower.endswith((".txt", ".ini", ".id")):
+                        base_stem = item.stem.strip()
+                        is_explicit_id = (
+                            "מקלט" in base_stem
+                            or base_stem in aliases
+                            or bool(re.fullmatch(r'(?:recorder|miklet|mekalet|rec|dok|usb)[\s_-]*(?:[0-9]+|[a-zA-Z]|[א-ת])', base_stem, re.IGNORECASE))
+                            or bool(re.fullmatch(r'0*[1-9][0-9]*', base_stem))
+                        )
+                        if is_explicit_id:
+                            normalized = storage.normalize_recorder_label(base_stem)
+                            if normalized:
+                                return normalized
     except Exception:
         pass
 
@@ -294,11 +302,12 @@ def get_drive_label(drive_path: Path) -> str:
         except Exception:
             pass
 
-    # 4. Check mount point name itself
+    # 4. Check mount point name itself (skip auto-generated Linux /media/usb_sdX1 names)
     mount_name = drive_path.name
-    normalized_mount = storage.normalize_recorder_label(mount_name)
-    if normalized_mount:
-        return normalized_mount
+    if not re.fullmatch(r'usb_sd[a-z][0-9]*', mount_name, re.IGNORECASE):
+        normalized_mount = storage.normalize_recorder_label(mount_name)
+        if normalized_mount:
+            return normalized_mount
 
     # 5. Linux USB drive partition number/letter mapping (e.g. sdb1 -> מקלט 1, sdc1 -> מקלט 2, sdd1 -> מקלט 3, sde1 -> מקלט 4)
     try:
@@ -399,7 +408,7 @@ def copy_and_verify_from_usb(
             pass
 
         # Verification Phase: Check exact size and audio validity
-        if not verify_audio_integrity(temp_target, expected_size):
+        if not verify_audio_integrity(temp_target, expected_size, expected_ext=unique_target.suffix):
             actual_size = temp_target.stat().st_size if temp_target.exists() else 0
             raise IOError(f"Integrity check failed! Expected {expected_size} bytes, got {actual_size} bytes.")
 
