@@ -2090,9 +2090,7 @@ async function deleteLesson(index, encodedFilename, encodedSourcePath) {
             pendingLessons.splice(index, 1);
             document.getElementById("pending-count").innerText = pendingLessons.length;
             renderPendingFolders();
-            if (pendingLessons.length === 0) {
-                renderPendingLessons();
-            }
+            renderPendingLessons();
             alert(`✓ הקובץ נמחק בהצלחה:\n${filename}`);
         } else {
             alert(data.message || data.detail || "שגיאה במחיקת הקובץ");

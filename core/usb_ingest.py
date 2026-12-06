@@ -18,6 +18,11 @@ except ImportError:
 import glob
 import subprocess
 
+_STALE_CLEANUP_COOLDOWN: Dict[str, float] = {}
+_STALE_CLEANUP_COOLDOWN_SEC = 300.0
+_MOUNT_FAILURE_BACKOFF: Dict[str, float] = {}
+_MOUNT_FAILURE_BACKOFF_SEC = 60.0
+
 def decode_hebrew_filename(filename: str) -> str:
     """Decodes improperly encoded Hebrew filenames (CP862/Windows-1255 to UTF-8)."""
     try:
@@ -33,6 +38,19 @@ def decode_hebrew_filename(filename: str) -> str:
         pass
     return filename
 
+def _get_mounted_paths() -> Set[str]:
+    """Reads /proc/mounts and returns the set of currently mounted target paths."""
+    mounted: Set[str] = set()
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    mounted.add(parts[1].replace("\\040", " "))
+    except OSError:
+        pass
+    return mounted
+
 def _cleanup_stale_usb_mounts():
     """Unmounts and removes orphaned /media/usb_* directories whose device disappeared."""
     if sys.platform.startswith("win"):
@@ -40,17 +58,38 @@ def _cleanup_stale_usb_mounts():
     media_dir = Path("/media")
     if not media_dir.exists():
         return
+    now = time.time()
+    mounted_paths: Optional[Set[str]] = None
     try:
         for entry in media_dir.iterdir():
             if entry.is_dir() and entry.name.startswith("usb_"):
                 dev_name = entry.name[len("usb_"):]
                 dev_path = Path(f"/dev/{dev_name}")
-                if not dev_path.exists():
+                entry_str = str(entry)
+                if dev_path.exists():
+                    _STALE_CLEANUP_COOLDOWN.pop(entry_str, None)
+                    continue
+                if now < _STALE_CLEANUP_COOLDOWN.get(entry_str, 0.0):
+                    continue
+                try:
+                    if mounted_paths is None:
+                        mounted_paths = _get_mounted_paths()
+                    if entry_str in mounted_paths:
+                        subprocess.run(["sudo", "-n", "umount", "-l", entry_str], capture_output=True, timeout=3)
+                    removed = False
                     try:
-                        subprocess.run(["sudo", "umount", "-l", str(entry)], capture_output=True, timeout=3)
-                        subprocess.run(["sudo", "rmdir", str(entry)], capture_output=True, timeout=3)
-                    except Exception:
-                        pass
+                        entry.rmdir()
+                        removed = True
+                    except OSError:
+                        res = subprocess.run(["sudo", "-n", "rmdir", entry_str], capture_output=True, timeout=3)
+                        if res.returncode == 0 or not entry.exists():
+                            removed = True
+                    if removed:
+                        _STALE_CLEANUP_COOLDOWN.pop(entry_str, None)
+                    else:
+                        _STALE_CLEANUP_COOLDOWN[entry_str] = now + _STALE_CLEANUP_COOLDOWN_SEC
+                except Exception:
+                    _STALE_CLEANUP_COOLDOWN[entry_str] = now + _STALE_CLEANUP_COOLDOWN_SEC
     except Exception:
         pass
 
@@ -66,14 +105,16 @@ def auto_mount_linux_usb():
     _cleanup_stale_usb_mounts()
 
     candidate_devs: List[str] = []
+    lsblk_ok = False
     # 1. Primary detection via lsblk: catches /dev/sda1 (when boot is NVMe), partitions, and raw superfloppy /dev/sdX
     try:
         res = subprocess.run(
-            ["lsblk", "-J", "-o", "NAME,RM,TYPE,MOUNTPOINT,FSTYPE,TRAN"],
+            ["lsblk", "-b", "-J", "-o", "NAME,RM,TYPE,MOUNTPOINT,FSTYPE,TRAN,SIZE"],
             capture_output=True, text=True, timeout=5
         )
         if res.returncode == 0 and res.stdout.strip():
             data = json.loads(res.stdout)
+            lsblk_ok = True
             def _collect(nodes, parent_is_usb=False):
                 for node in nodes or []:
                     name = node.get("NAME") or node.get("name")
@@ -82,11 +123,20 @@ def auto_mount_linux_usb():
                     ntype = (node.get("TYPE") or node.get("type") or "").lower()
                     mp = node.get("MOUNTPOINT") or node.get("mountpoint")
                     fstype = (node.get("FSTYPE") or node.get("fstype") or "").lower()
+                    raw_size = node.get("SIZE") if "SIZE" in node else node.get("size")
+                    try:
+                        size_bytes = int(raw_size) if raw_size is not None and str(raw_size).strip() != "" else 0
+                    except (ValueError, TypeError):
+                        size_bytes = 0
                     children = node.get("children") or []
                     is_usb = parent_is_usb or rm or (tran == "usb")
                     if children:
                         _collect(children, is_usb)
                     elif is_usb and name and not mp and ntype in ("part", "disk"):
+                        if size_bytes <= 0:
+                            continue
+                        if ntype == "disk" and not fstype:
+                            continue
                         if fstype in ("", "vfat", "fat", "fat32", "fat16", "exfat", "msdos", "ntfs"):
                             candidate_devs.append(f"/dev/{name}")
             _collect(data.get("blockdevices", []))
@@ -94,31 +144,39 @@ def auto_mount_linux_usb():
         pass
 
     # 2. Fallback glob in case lsblk JSON failed
-    if not candidate_devs:
+    if not lsblk_ok and not candidate_devs:
         candidate_devs = glob.glob("/dev/sd[a-z][0-9]*")
 
+    now = time.time()
     for dev in candidate_devs:
+        if now < _MOUNT_FAILURE_BACKOFF.get(dev, 0.0):
+            continue
         try:
             # Skip root filesystem device just in case
             res = subprocess.run(["findmnt", "-n", "-o", "TARGET", dev], capture_output=True, text=True, timeout=3)
             if res.stdout.strip():
+                _MOUNT_FAILURE_BACKOFF.pop(dev, None)
                 continue  # Already mounted
 
             # Try to auto-mount to /media/usb_<partition_name> with full permissions & Hebrew UTF-8 support
             mount_point = Path(f"/media/usb_{Path(dev).name}")
-            subprocess.run(["sudo", "mkdir", "-p", str(mount_point)], capture_output=True, text=True, timeout=3)
+            subprocess.run(["sudo", "-n", "mkdir", "-p", str(mount_point)], capture_output=True, text=True, timeout=3)
             mnt_res = subprocess.run(
-                ["sudo", "mount", "-o", "umask=000,iocharset=utf8,codepage=862", dev, str(mount_point)],
+                ["sudo", "-n", "mount", "-o", "umask=000,iocharset=utf8,codepage=862", dev, str(mount_point)],
                 capture_output=True, text=True, timeout=5
             )
             if mnt_res.returncode != 0:
                 # Retry without codepage (e.g. exFAT / NTFS)
-                subprocess.run(
-                    ["sudo", "mount", "-o", "umask=000", dev, str(mount_point)],
+                mnt_res = subprocess.run(
+                    ["sudo", "-n", "mount", "-o", "umask=000", dev, str(mount_point)],
                     capture_output=True, text=True, timeout=5
                 )
+            if mnt_res.returncode == 0:
+                _MOUNT_FAILURE_BACKOFF.pop(dev, None)
+            else:
+                _MOUNT_FAILURE_BACKOFF[dev] = time.time() + _MOUNT_FAILURE_BACKOFF_SEC
         except Exception:
-            pass
+            _MOUNT_FAILURE_BACKOFF[dev] = time.time() + _MOUNT_FAILURE_BACKOFF_SEC
 
 def get_removable_mounts() -> List[Path]:
     """
@@ -368,18 +426,27 @@ def copy_and_verify_from_usb(
     filename = target_name if target_name else source_file.name
 
     # Check if this exact file was already fully ingested in target_dir or needs_review
+    source_hash: Optional[str] = None
     target_candidate = target_dir / filename
     if target_candidate.exists() and target_candidate.stat().st_size == expected_size:
-        print(f"[USB Ingest] File {filename} already fully ingested (size {expected_size} matches). Skipping duplicate.")
-        if delete_source:
-            try:
-                source_file.unlink()
-            except Exception:
+        try:
+            source_hash = calculate_sha256(str(source_file))
+            target_hash = calculate_sha256(str(target_candidate))
+        except OSError:
+            source_hash = None
+            target_hash = None
+        if source_hash and target_hash and source_hash == target_hash:
+            print(f"[USB Ingest] File {filename} already fully ingested (size {expected_size} & SHA-256 match). Skipping duplicate.")
+            if delete_source:
                 try:
-                    subprocess.run(["sudo", "rm", "-f", str(source_file)], capture_output=True, text=True)
+                    source_file.unlink()
                 except Exception:
-                    pass
-        return target_candidate
+                    try:
+                        subprocess.run(["sudo", "-n", "rm", "-f", str(source_file)], capture_output=True, text=True)
+                    except Exception:
+                        pass
+            return target_candidate
+        print(f"[USB Ingest] Same name & size for {filename} but SHA-256 differs; preserving both files.")
 
     unique_target = get_unique_filepath(target_dir, filename)
     
@@ -407,10 +474,16 @@ def copy_and_verify_from_usb(
         except (OSError, Exception):
             pass
 
-        # Verification Phase: Check exact size and audio validity
+        # Verification Phase: Check exact size, audio validity, and SHA-256 checksum
         if not verify_audio_integrity(temp_target, expected_size, expected_ext=unique_target.suffix):
             actual_size = temp_target.stat().st_size if temp_target.exists() else 0
             raise IOError(f"Integrity check failed! Expected {expected_size} bytes, got {actual_size} bytes.")
+
+        if source_hash is None:
+            source_hash = calculate_sha256(str(source_file))
+        temp_hash = calculate_sha256(str(temp_target))
+        if source_hash != temp_hash:
+            raise IOError(f"SHA-256 mismatch! Source {source_hash[:12]} != Copied {temp_hash[:12]}")
 
         # Atomic Promotion: Move temp file to final destination
         os.replace(str(temp_target), str(unique_target))
@@ -449,7 +522,7 @@ def copy_and_verify_from_usb(
                 print(f"[USB Ingest] ✓ Cleared from recorder: {source_file.name}")
             except Exception:
                 try:
-                    subprocess.run(["sudo", "rm", "-f", str(source_file)], capture_output=True, text=True)
+                    subprocess.run(["sudo", "-n", "rm", "-f", str(source_file)], capture_output=True, text=True)
                     print(f"[USB Ingest] ✓ Cleared via sudo rm: {source_file.name}")
                 except Exception as del_err:
                     print(f"[USB Ingest] Note: Could not delete from recorder ({del_err}). Original kept on USB.")
@@ -515,6 +588,14 @@ def scan_and_ingest_path(
                     print(f"[USB Ingest] Error handling {file}: {file_err}")
     except Exception as walk_err:
         print(f"[USB Ingest] Drive scan interrupted ({drive_path}): {walk_err}")
+
+    if ingested_files and delete_source and not sys.platform.startswith("win"):
+        sync_fn = getattr(os, "sync", None)
+        if callable(sync_fn):
+            try:
+                sync_fn()
+            except OSError:
+                pass
 
     print(f"[USB Ingest] Ingestion complete: {len(ingested_files)} file(s) ingested from {drive_path.name} ({rec_label}).")
     return ingested_files

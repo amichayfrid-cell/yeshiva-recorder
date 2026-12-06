@@ -8,6 +8,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import config
+from core import usb_ingest
+from web import db
 from web import storage
 from web import server
 
@@ -114,6 +116,7 @@ def _reset_all_caches() -> None:
     storage._RECORDER_SOURCES_CACHE = None
     storage._RECORDER_NEGATIVE_CACHE.clear()
     storage._RECORDER_ALIASES_CACHE = None
+    storage._DEFAULT_FIXES_APPLIED = False
     storage._NOTES_CACHE = None
     storage._NOTES_CACHE_MTIME = 0.0
     storage._NOTES_CACHE_TIME = 0.0
@@ -121,6 +124,11 @@ def _reset_all_caches() -> None:
     storage._ALL_FOLDERS_CACHE = None
     storage._ALL_FOLDERS_CACHE_TIME = 0.0
     storage._IS_CRAWLING_FOLDERS = False
+
+    db.reset_db_connection()
+
+    usb_ingest._STALE_CLEANUP_COOLDOWN.clear()
+    usb_ingest._MOUNT_FAILURE_BACKOFF.clear()
 
     server._PENDING_LESSONS_CACHE = None
     server._PENDING_LESSONS_CACHE_TIME = 0.0
@@ -132,6 +140,8 @@ def _reset_all_caches() -> None:
     server._RAV_TZVI_CATALOG_CACHE = None
     server._RAV_TZVI_CATALOG_TIME = 0.0
     server.ACTIVE_SESSIONS.clear()
+    server.SESSION_EXPIRY.clear()
+    server.clear_login_rate_limits()
     server.STREAMING_TOKENS.clear()
 
 
@@ -170,7 +180,8 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(config, "NETWORK_SHARE_UPLOAD_SUBDIR", net_share_upload)
     monkeypatch.setattr(config, "LOCAL_UPLOAD_DIR", local_upload_dir)
 
-    # Patch storage paths
+    # Patch storage & SQLite DB paths
+    monkeypatch.setattr(db, "DB_FILE", data_dir / "yeshiva.db")
     monkeypatch.setattr(storage, "NOTES_FILE", data_dir / "notes.json")
     monkeypatch.setattr(storage, "RECORDER_SOURCES_FILE", data_dir / "recorder_sources.json")
     monkeypatch.setattr(storage, "RECORDER_ALIASES_FILE", data_dir / "recorder_aliases.json")
@@ -180,6 +191,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(server, "TRANSCODED_CACHE_DIR", transcoded_dir)
 
     _reset_all_caches()
+    db.init_db(migrate=False)
     yield tmp_path
     _reset_all_caches()
 

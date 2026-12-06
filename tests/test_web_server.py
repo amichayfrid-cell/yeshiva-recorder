@@ -1,8 +1,10 @@
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 from mutagen.easyid3 import EasyID3
 
 import config
@@ -449,3 +451,191 @@ def test_rav_tzvi_portal_browse_search_docs_and_stream(client, monkeypatch):
     assert "<u><em><strong>טקסט לבדיקה</strong></em></u>" in fallback_html
     assert "<table class='doc-table'>" in fallback_html
     assert "תא בטבלה" in fallback_html
+
+
+# ==========================================
+# Security Hardening Regression Tests
+# ==========================================
+
+
+def test_path_traversal_rejected_with_403_on_admin_endpoints(auth_client, tmp_path: Path):
+    outside_file = tmp_path / "outside_secret.mp3"
+    outside_file.write_bytes(make_valid_mp3_bytes())
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+
+    valid_lesson = config.LOCAL_STAGING_DIR / "(ה כסלו תשפז) 10.00.mp3"
+    valid_lesson.write_bytes(make_valid_mp3_bytes())
+
+    # 1. /api/audio/stream rejects file outside allowed roots
+    res_stream = auth_client.get(
+        "/api/audio/stream",
+        params={"filename": outside_file.name, "source_path": str(outside_file)},
+    )
+    assert res_stream.status_code == 403
+
+    # 2. /api/folders/create rejects base_folder outside allowed roots and traversal names
+    res_dir_out = auth_client.post(
+        "/api/folders/create",
+        data={"base_folder": str(outside_dir), "new_folder_name": "sub"},
+    )
+    assert res_dir_out.status_code == 403
+
+    res_dir_trav = auth_client.post(
+        "/api/folders/create",
+        data={"base_folder": str(config.DATA_DIR), "new_folder_name": "../escape"},
+    )
+    assert res_dir_trav.status_code == 403
+
+    # 3. /api/lessons/classify rejects source outside allowed roots AND dest outside allowed roots
+    res_cls_src = auth_client.post(
+        "/api/lessons/classify",
+        data={
+            "filename": outside_file.name,
+            "source_path": str(outside_file),
+            "rabbi_name": "הרב א",
+            "lesson_topic": "נושא",
+            "hebrew_date": "ה כסלו תשפז",
+            "destination_folder": str(config.DATA_DIR / "sorted"),
+        },
+    )
+    assert res_cls_src.status_code == 403
+    assert outside_file.exists()
+
+    res_cls_dst = auth_client.post(
+        "/api/lessons/classify",
+        data={
+            "filename": valid_lesson.name,
+            "source_path": str(valid_lesson),
+            "rabbi_name": "הרב א",
+            "lesson_topic": "נושא",
+            "hebrew_date": "ה כסלו תשפז",
+            "destination_folder": str(outside_dir),
+        },
+    )
+    assert res_cls_dst.status_code == 403
+    assert valid_lesson.exists()
+
+    # 4. /api/lessons/update rejects dest outside allowed roots AND source outside allowed roots
+    res_upd_dst = auth_client.post(
+        "/api/lessons/update",
+        data={
+            "source_path": str(valid_lesson),
+            "rabbi_name": "הרב א",
+            "lesson_topic": "נושא",
+            "hebrew_date": "ה כסלו תשפז",
+            "destination_folder": str(outside_dir),
+        },
+    )
+    assert res_upd_dst.status_code == 403
+    assert valid_lesson.exists()
+
+    res_upd_src = auth_client.post(
+        "/api/lessons/update",
+        data={
+            "source_path": str(outside_file),
+            "rabbi_name": "הרב א",
+            "lesson_topic": "נושא",
+            "hebrew_date": "ה כסלו תשפז",
+            "destination_folder": str(config.DATA_DIR / "sorted"),
+        },
+    )
+    assert res_upd_src.status_code == 403
+    assert outside_file.exists()
+
+
+def test_rav_tzvi_path_traversal_and_symlink_escape_rejected(client, tmp_path: Path):
+    outside_secret = tmp_path / "secret_outside.txt"
+    outside_secret.write_text("TOP SECRET", encoding="utf-8")
+
+    # Dot-dot traversal blocked directly and via API
+    with pytest.raises(HTTPException) as exc_info:
+        server.resolve_rav_tzvi_path("local/../../secret_outside.txt")
+    assert exc_info.value.status_code == 403
+
+    res_browse = client.get("/api/rav-tzvi/browse", params={"subpath": "local/.."})
+    assert res_browse.status_code == 403
+
+    # Symlink escape blocked
+    symlink_path = config.RAV_TZVI_DIR / "escape_link.txt"
+    try:
+        symlink_path.symlink_to(outside_secret)
+    except OSError:
+        pytest.skip("Platform does not permit creating symlinks")
+
+    with pytest.raises(HTTPException) as sym_exc:
+        server.resolve_rav_tzvi_path("local/escape_link.txt")
+    assert sym_exc.value.status_code == 403
+
+    tok = client.post("/api/rav-tzvi/token", params={"file": "local/escape_link.txt"}).json()["token"]
+    assert client.get(
+        "/api/rav-tzvi/view-doc", params={"file": "local/escape_link.txt", "token": tok}
+    ).status_code == 403
+    assert client.get(
+        "/api/rav-tzvi/stream", params={"file": "local/escape_link.txt", "token": tok}
+    ).status_code == 403
+
+
+def test_debug_endpoints_require_authentication(client, auth_client):
+    assert client.get("/api/debug/upload-status").status_code == 401
+    assert client.get("/api/rav-tzvi/debug").status_code == 401
+
+    res_upload = auth_client.get("/api/debug/upload-status")
+    assert res_upload.status_code == 200
+    assert res_upload.json()["status"] == "success"
+
+    res_rt = auth_client.get("/api/rav-tzvi/debug")
+    assert res_rt.status_code == 200
+    assert "sources" in res_rt.json()
+
+
+def test_login_rate_limiting_returns_429(client):
+    for _ in range(10):
+        res = client.post("/login", data={"password": "wrong-password"}, follow_redirects=False)
+        assert res.status_code == 302
+        assert res.headers["location"] == "/login?error=1"
+
+    # 11th attempt within 5-minute window is rejected with 429 even with valid password
+    res_limited = client.post(
+        "/login", data={"password": server.ADMIN_PASSWORD}, follow_redirects=False
+    )
+    assert res_limited.status_code == 429
+
+    # Clearing rate limits restores normal login
+    server.clear_login_rate_limits()
+    res_ok = client.post(
+        "/login", data={"password": server.ADMIN_PASSWORD}, follow_redirects=False
+    )
+    assert res_ok.status_code == 302
+    assert res_ok.headers["location"] == "/admin"
+
+
+def test_doc_viewer_html_sanitization(tmp_path: Path, monkeypatch):
+    dirty = (
+        '<h1>כותרת</h1>'
+        '<p onclick="alert(1)">תוכן בטוח</p>'
+        '<script>alert("xss")</script>'
+        '<iframe src="https://evil.example/frame"></iframe>'
+        '<object data="evil.swf">bad</object>'
+        '<embed src="evil.swf">'
+        '<a href="javascript:alert(2)">bad link</a>'
+        '<a href="https://example.com/ok">good link</a>'
+        '<img src="x" onerror="alert(3)">'
+    )
+    clean = server.sanitize_html(dirty)
+    assert "<h1>כותרת</h1>" in clean
+    assert "<p>תוכן בטוח</p>" in clean
+    assert "https://example.com/ok" in clean
+    for forbidden in ("<script", "alert(", "<iframe", "<object", "<embed", "onclick", "onerror", "javascript:"):
+        assert forbidden not in clean.lower()
+
+    # Verify docx_to_html runs sanitizer on mammoth HTML output
+    import mammoth
+
+    docx_path = make_valid_docx(tmp_path / "xss_test.docx")
+    monkeypatch.setattr(mammoth, "convert_to_html", lambda _: SimpleNamespace(value=dirty))
+    rendered = server.docx_to_html(docx_path)
+    assert "כותרת" in rendered
+    assert "<script" not in rendered.lower()
+    assert "onerror" not in rendered.lower()
+    assert "javascript:" not in rendered.lower()

@@ -1,3 +1,4 @@
+import struct
 from datetime import date, datetime, time
 from pathlib import Path
 from types import SimpleNamespace
@@ -104,6 +105,29 @@ def test_extract_wav_riff_datetime(tmp_path: Path):
     not_wav = tmp_path / "bad.wav"
     not_wav.write_bytes(b"NOT_RIFF_DATA")
     assert hebrew_date.extract_wav_riff_datetime(not_wav) is None
+
+
+def test_extract_wav_riff_datetime_zero_chunk_and_odd_chunk_alignment(tmp_path: Path):
+    # 1. Corrupt WAV with chunk_size == 0 must break immediately (never hang in infinite loop)
+    zero_chunk = b"JUNK" + struct.pack("<I", 0)
+    zero_body = b"WAVE" + zero_chunk + b"data" + struct.pack("<I", 4) + b"\x00\x00\x00\x00"
+    zero_wav = tmp_path / "zero_chunk.wav"
+    zero_wav.write_bytes(b"RIFF" + struct.pack("<I", len(zero_body)) + zero_body)
+    assert hebrew_date.extract_wav_riff_datetime(zero_wav) is None
+
+    # 2. Odd-sized chunk (size=5 + 1 RIFF word-alignment pad byte) before valid bext chunk
+    odd_junk_payload = b"12345"
+    odd_junk_chunk = b"JUNK" + struct.pack("<I", len(odd_junk_payload)) + odd_junk_payload + b"\x00"
+
+    bext_buf = bytearray(348)
+    bext_buf[320:330] = b"2026-11-14"
+    bext_buf[330:338] = b"14:25:30"
+    bext_chunk = b"bext" + struct.pack("<I", len(bext_buf)) + bytes(bext_buf)
+
+    odd_body = b"WAVE" + odd_junk_chunk + bext_chunk
+    odd_wav = tmp_path / "odd_chunk.wav"
+    odd_wav.write_bytes(b"RIFF" + struct.pack("<I", len(odd_body)) + odd_body)
+    assert hebrew_date.extract_wav_riff_datetime(odd_wav) == datetime(2026, 11, 14, 14, 25, 30)
 
 
 def test_extract_sony_icd_datetime(tmp_path: Path):

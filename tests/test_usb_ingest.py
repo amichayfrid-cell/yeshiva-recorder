@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 from pathlib import Path
@@ -7,7 +8,7 @@ import pytest
 from mutagen.mp3 import MP3
 
 import config
-from core import usb_ingest
+from core import file_manager, usb_ingest
 from tests.conftest import make_valid_mp3_bytes, make_valid_wav_bytes
 from web import storage
 
@@ -193,3 +194,157 @@ def test_get_removable_mounts_windows_and_linux(monkeypatch):
     assert Path("/mnt/sd_card") in linux_mounts
     assert config.NETWORK_MOUNT_POINT not in linux_mounts
     assert Path("/mnt/other_smb") not in linux_mounts
+
+
+def test_auto_mount_linux_usb_skips_zero_byte_and_raw_disk_and_applies_backoff(monkeypatch):
+    monkeypatch.setattr(usb_ingest.sys, "platform", "linux")
+    monkeypatch.setattr(usb_ingest, "_cleanup_stale_usb_mounts", lambda: None)
+
+    lsblk_payload = {
+        "blockdevices": [
+            {
+                "name": "sdc",
+                "rm": True,
+                "type": "disk",
+                "mountpoint": None,
+                "fstype": None,
+                "tran": "usb",
+                "size": 0,
+            },
+            {
+                "name": "sdd",
+                "rm": True,
+                "type": "disk",
+                "mountpoint": None,
+                "fstype": "",
+                "tran": "usb",
+                "size": 16000000000,
+            },
+            {
+                "name": "sde",
+                "rm": True,
+                "type": "disk",
+                "mountpoint": None,
+                "fstype": None,
+                "tran": "usb",
+                "size": 0,
+                "children": [
+                    {
+                        "name": "sde1",
+                        "rm": True,
+                        "type": "part",
+                        "mountpoint": None,
+                        "fstype": "vfat",
+                        "tran": "usb",
+                        "size": 0,
+                    }
+                ],
+            },
+            {
+                "name": "sdf",
+                "rm": True,
+                "type": "disk",
+                "mountpoint": None,
+                "fstype": None,
+                "tran": "usb",
+                "size": 8000000000,
+                "children": [
+                    {
+                        "name": "sdf1",
+                        "rm": True,
+                        "type": "part",
+                        "mountpoint": None,
+                        "fstype": "vfat",
+                        "tran": "usb",
+                        "size": 8000000000,
+                    }
+                ],
+            },
+        ]
+    }
+
+    calls = []
+    mount_returncode = {"value": 0}
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == "lsblk":
+            assert "-b" in cmd
+            assert "SIZE" in cmd[-1]
+            return SimpleNamespace(returncode=0, stdout=json.dumps(lsblk_payload), stderr="")
+        if cmd[0] == "findmnt":
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+        if cmd[:3] == ["sudo", "-n", "mount"]:
+            return SimpleNamespace(returncode=mount_returncode["value"], stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(usb_ingest.subprocess, "run", fake_run)
+
+    usb_ingest.auto_mount_linux_usb()
+    mount_cmds = [c for c in calls if c[:3] == ["sudo", "-n", "mount"]]
+    assert len(mount_cmds) == 1
+    assert "/dev/sdf1" in mount_cmds[0]
+    assert not any(
+        dev in " ".join(c) for c in mount_cmds for dev in ("/dev/sdc", "/dev/sdd", "/dev/sde1")
+    )
+
+    # Verify mount-failure backoff prevents hammering a failing device on immediate retries
+    calls.clear()
+    mount_returncode["value"] = 32
+    usb_ingest.auto_mount_linux_usb()
+    failed_mounts_first = [c for c in calls if c[:3] == ["sudo", "-n", "mount"]]
+    assert len(failed_mounts_first) >= 1
+    assert "/dev/sdf1" in usb_ingest._MOUNT_FAILURE_BACKOFF
+
+    calls.clear()
+    usb_ingest.auto_mount_linux_usb()
+    failed_mounts_second = [c for c in calls if c[:3] == ["sudo", "-n", "mount"]]
+    assert failed_mounts_second == []
+
+
+def test_copy_and_verify_from_usb_sha256_distinguishes_same_size_and_catches_corruption(
+    tmp_path: Path, monkeypatch
+):
+    src_dir = tmp_path / "usb"
+    src_dir.mkdir()
+
+    # Build two valid MP3 payloads with IDENTICAL byte size but DIFFERENT contents/SHA-256
+    frame_a = b"\xff\xfb\x90\x00" + (b"\x11" * 413)
+    frame_b = b"\xff\xfb\x90\x00" + (b"\x22" * 413)
+    bytes_a = frame_a * 20
+    bytes_b = frame_b * 20
+    assert len(bytes_a) == len(bytes_b)
+
+    existing = config.INCOMING_DIR / "REC001.mp3"
+    existing.write_bytes(bytes_a)
+
+    src_diff = src_dir / "REC001.mp3"
+    src_diff.write_bytes(bytes_b)
+    expected_b_hash = file_manager.calculate_sha256(str(src_diff))
+
+    # Same filename & same size, different SHA-256 -> MUST NOT skip as duplicate or overwrite
+    dest = usb_ingest.copy_and_verify_from_usb(
+        src_diff, target_dir=config.INCOMING_DIR, delete_source=True
+    )
+    assert dest is not None
+    assert dest != existing
+    assert dest.name == "REC001_1.mp3"
+    assert existing.read_bytes() == bytes_a
+    assert file_manager.calculate_sha256(str(dest)) == expected_b_hash
+    assert not src_diff.exists()
+
+    # Corrupt copy producing identical size & valid MP3 header but wrong SHA-256 -> must fail & keep source
+    src_corrupt_copy = src_dir / "REC002.mp3"
+    src_corrupt_copy.write_bytes(bytes_a)
+
+    def corrupt_after_copy(src, dst):
+        Path(dst).write_bytes(bytes_b)  # same length, valid MP3 frames, wrong SHA-256!
+
+    monkeypatch.setattr(usb_ingest.shutil, "copystat", corrupt_after_copy)
+    res = usb_ingest.copy_and_verify_from_usb(
+        src_corrupt_copy, target_dir=config.INCOMING_DIR, delete_source=True
+    )
+    assert res is None
+    assert src_corrupt_copy.exists()
+    assert not (config.INCOMING_DIR / "REC002.mp3").exists()
+    assert not list(config.INCOMING_DIR.glob(".part_*"))

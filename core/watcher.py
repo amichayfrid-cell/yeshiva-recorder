@@ -176,17 +176,6 @@ def process_single_audio_file(filepath: Path) -> Path:
             storage.set_recorder_source(final_path.name, recorder_source)
         except Exception:
             pass
-        if final_path.suffix.lower() == ".mp3":
-            try:
-                from mutagen.mp3 import MP3
-                from mutagen.id3 import TXXX
-                audio = MP3(str(final_path))
-                if audio.tags is None:
-                    audio.add_tags()
-                audio.tags.add(TXXX(encoding=3, desc="recorder", text=[recorder_source]))
-                audio.save()
-            except Exception:
-                pass
 
     # Ensure final file keeps the true recording timestamp
     try:

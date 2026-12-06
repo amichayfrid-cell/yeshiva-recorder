@@ -2,11 +2,13 @@ import os
 import shutil
 import hashlib
 import json
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, Optional
 
 import config
+
 
 def calculate_sha256(filepath: str) -> str:
     """Calculates the SHA-256 hash of a file for integrity verification."""
@@ -15,6 +17,7 @@ def calculate_sha256(filepath: str) -> str:
         while chunk := f.read(8192):
             hasher.update(chunk)
     return hasher.hexdigest()
+
 
 def get_unique_filepath(target_dir: Path, base_filename: str) -> Path:
     """
@@ -35,6 +38,7 @@ def get_unique_filepath(target_dir: Path, base_filename: str) -> Path:
         if not candidate_path.exists():
             return candidate_path
         counter += 1
+
 
 def safe_move(source_path: str, target_path: Path) -> Path:
     """
@@ -83,6 +87,7 @@ def safe_move(source_path: str, target_path: Path) -> Path:
         raise
 
     return target_path
+
 
 def apply_id3_tags(
     filepath: Path,
@@ -156,6 +161,7 @@ def apply_id3_tags(
         print(f"[ID3] Warning: Could not write ID3 tags to {filepath.name}: {e}")
         return False
 
+
 def cleanup_temp_files() -> int:
     """
     Cleans up orphaned temporary audio files (tmp*.mp3, tmp*.wav)
@@ -188,6 +194,7 @@ def cleanup_temp_files() -> int:
         print(f"[Cleanup] Removed {deleted_count} stale temporary audio files.")
     return deleted_count
 
+
 def record_history(
     original_filename: str,
     final_filepath: Path,
@@ -195,56 +202,93 @@ def record_history(
     metadata: Optional[Dict[str, Any]] = None
 ) -> None:
     """
-    Appends a processing record to data/history.json with automatic rotation (keeps last MAX_HISTORY_ENTRIES).
+    Records a processing entry into SQLite (via web/db.py) and atomically updates
+    data/history.json with automatic rotation (keeps last MAX_HISTORY_ENTRIES),
+    plus appends to the Excel-compatible CSV report.
     """
+    now_dt = datetime.now()
+    meta = metadata or {}
+    sha256_val = calculate_sha256(str(final_filepath)) if final_filepath.exists() else None
+    max_entries = getattr(config, "MAX_HISTORY_ENTRIES", 500)
+
     history_entry = {
-        "timestamp": datetime.now().isoformat(),
+        "timestamp": now_dt.isoformat(),
         "original_filename": original_filename,
         "final_filepath": str(final_filepath),
         "status": status,
-        "metadata": metadata or {},
-        "sha256": calculate_sha256(str(final_filepath)) if final_filepath.exists() else None
+        "metadata": meta,
+        "sha256": sha256_val,
     }
 
+    # 1. Primary storage: SQLite (WAL)
+    try:
+        from web import db
+        db.append_history(
+            timestamp=history_entry["timestamp"],
+            original_filename=original_filename,
+            final_filepath=str(final_filepath),
+            status=status,
+            metadata=meta,
+            sha256=sha256_val,
+            max_entries=max_entries,
+        )
+    except Exception as e:
+        print(f"[History] Warning: Could not record history to SQLite: {e}")
+
+    # 2. Backwards-compatible atomic JSON write to config.HISTORY_FILE
     history = []
     if config.HISTORY_FILE.exists():
         try:
             with open(config.HISTORY_FILE, "r", encoding="utf-8") as f:
-                history = json.load(f)
+                loaded = json.load(f)
+                if isinstance(loaded, list):
+                    history = loaded
         except (json.JSONDecodeError, OSError):
             history = []
 
     history.append(history_entry)
 
     # Log Rotation: Keep only the most recent N entries
-    max_entries = getattr(config, "MAX_HISTORY_ENTRIES", 500)
     if len(history) > max_entries:
         history = history[-max_entries:]
 
-    with open(config.HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(history, f, ensure_ascii=False, indent=2)
+    tmp_history = (
+        config.HISTORY_FILE.parent
+        / f".{config.HISTORY_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
+    try:
+        config.HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp_history, "w", encoding="utf-8") as f:
+            json.dump(history, f, ensure_ascii=False, indent=2)
+        os.replace(str(tmp_history), str(config.HISTORY_FILE))
+    except Exception as e:
+        try:
+            if tmp_history.exists():
+                tmp_history.unlink()
+        except OSError:
+            pass
+        print(f"[History] Warning: Could not update history.json: {e}")
 
-    # Generate / Update CSV Report with UTF-8 BOM for crystal-clear Hebrew in Excel
+    # 3. Generate / Update CSV Report with UTF-8 BOM for crystal-clear Hebrew in Excel
     report_csv = config.DATA_DIR / "processing_report.csv"
     try:
+        report_csv.parent.mkdir(parents=True, exist_ok=True)
         write_header = not report_csv.exists()
         with open(report_csv, "a", encoding="utf-8-sig") as f:
             if write_header:
                 f.write("זמן עיבוד,שם קובץ מקורי,רב שזוהה,נושא שזוהה,סטטוס סיווג,שם קובץ סופי\n")
-            
-            meta = metadata or {}
+
             rabbi = meta.get("rabbi") or "לא זוהה"
             topic = meta.get("topic") or "לא זוהה"
             status_hebrew = "סווג בהצלחה" if status == "sorted" else "לבדיקה ידנית"
             final_name = final_filepath.name
-            timestamp_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            
+            timestamp_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+
             # Clean fields for CSV
             def clean_csv(text):
                 return '"' + str(text).replace('"', '""') + '"'
-                
+
             line = f"{clean_csv(timestamp_str)},{clean_csv(original_filename)},{clean_csv(rabbi)},{clean_csv(topic)},{clean_csv(status_hebrew)},{clean_csv(final_name)}\n"
             f.write(line)
     except Exception as e:
         print(f"[Report] Warning: Could not update CSV report: {e}")
-

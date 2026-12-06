@@ -202,6 +202,8 @@ def extract_wav_riff_datetime(file_path: Path) -> Optional[datetime]:
                 if len(chunk_hdr) < 8:
                     break
                 chunk_id, chunk_size = struct.unpack('<4sI', chunk_hdr)
+                if chunk_size == 0:
+                    break
                 if chunk_id == b'bext':
                     bext_data = f.read(min(chunk_size, 1024))
                     if len(bext_data) >= 338:
@@ -211,7 +213,7 @@ def extract_wav_riff_datetime(file_path: Path) -> Optional[datetime]:
                             return datetime.strptime(f"{d_str} {t_str}", "%Y-%m-%d %H:%M:%S")
                     break
                 else:
-                    f.seek(chunk_size, 1)
+                    f.seek(chunk_size + (chunk_size % 2), 1)
     except Exception:
         pass
     return None
@@ -366,5 +368,3 @@ def extract_recording_datetime(
             pass
 
     return base_dt if base_dt else datetime.now()
-
-    return datetime.now()
