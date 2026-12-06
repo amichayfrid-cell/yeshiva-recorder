@@ -6,6 +6,11 @@ venv/
 env/
 .venv/
 .env
+.env.*
+!.env.example
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
 # Large Models & Weights
 ivrit_model/
@@ -20,19 +25,24 @@ dcaa7ecd*
 *.ogg
 *.wma
 
-# Temporary & Working Files
+# Temporary, Packaging & OS Files
 .tmp/
 tmp*
 *.log
+deploy_patch.tar.gz
 benchmark_*.md
 benchmark_*.json
+.DS_Store
+Thumbs.db
 
-# Data Directories & Logs (Preserve folder structure with .gitkeep)
+# Runtime Data Directories & State Files (Preserve folder structure with .gitkeep)
+data/*
+!data/incoming/
+!data/sorted/
+!data/needs_review/
 data/incoming/*
 data/sorted/*
 data/needs_review/*
-data/history.json
-data/simulated_usb/
 !data/incoming/.gitkeep
 !data/sorted/.gitkeep
 !data/needs_review/.gitkeep
