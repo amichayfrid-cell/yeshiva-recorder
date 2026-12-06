@@ -18,21 +18,50 @@ _RECORDER_NEGATIVE_CACHE: set = set()
 
 RECORDER_ALIASES_FILE = config.DATA_DIR / "recorder_aliases.json"
 _RECORDER_ALIASES_CACHE: Optional[Dict[str, str]] = None
+_DEFAULT_FIXES_APPLIED: bool = False
+
+DEFAULT_RECORDER_ALIASES: Dict[str, str] = {
+    "מקלט מדברה": "מקלט 2",
+    "מדברה": "מקלט 2",
+}
 
 def get_recorder_aliases() -> Dict[str, str]:
     global _RECORDER_ALIASES_CACHE
     if _RECORDER_ALIASES_CACHE is not None:
         return dict(_RECORDER_ALIASES_CACHE)
-    if not RECORDER_ALIASES_FILE.exists():
-        _RECORDER_ALIASES_CACHE = {}
-        return {}
-    try:
-        with open(RECORDER_ALIASES_FILE, "r", encoding="utf-8") as f:
-            _RECORDER_ALIASES_CACHE = json.load(f)
-            return dict(_RECORDER_ALIASES_CACHE)
-    except Exception:
-        _RECORDER_ALIASES_CACHE = {}
-        return {}
+    aliases: Dict[str, str] = {}
+    if RECORDER_ALIASES_FILE.exists():
+        try:
+            with open(RECORDER_ALIASES_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    aliases = loaded
+        except Exception:
+            aliases = {}
+
+    # Seed defaults if not present & break any reverse loop (e.g. 'מקלט 2' -> 'מקלט מדברה')
+    changed = False
+    for src_k, dst_v in DEFAULT_RECORDER_ALIASES.items():
+        if aliases.get(dst_v) == src_k:
+            aliases.pop(dst_v, None)
+            changed = True
+        num_m = re.fullmatch(r'מקלט\s+(\d+)', dst_v)
+        if num_m and aliases.get(num_m.group(1)) == src_k:
+            aliases.pop(num_m.group(1), None)
+            changed = True
+        if src_k not in aliases:
+            aliases[src_k] = dst_v
+            changed = True
+
+    _RECORDER_ALIASES_CACHE = aliases
+    if changed:
+        try:
+            RECORDER_ALIASES_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with open(RECORDER_ALIASES_FILE, "w", encoding="utf-8") as f:
+                json.dump(aliases, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+    return dict(_RECORDER_ALIASES_CACHE)
 
 def save_recorder_alias(old_label: str, new_label: str):
     global _RECORDER_ALIASES_CACHE
@@ -40,20 +69,36 @@ def save_recorder_alias(old_label: str, new_label: str):
         return
     aliases = get_recorder_aliases()
     clean_new = clean_user_recorder_label(new_label) if 'clean_user_recorder_label' in globals() else str(new_label).strip()
-    
-    aliases[str(old_label).strip()] = clean_new
-    dec = decode_raw_label(old_label)
-    if dec:
-        aliases[dec] = clean_new
-    norm = normalize_recorder_label(old_label)
-    if norm:
-        aliases[norm] = clean_new
-    
-    num_match = re.search(r'(\d+)', str(old_label))
+    clean_old = str(old_label).strip()
+    dec_old = decode_raw_label(old_label)
+
+    # Remove clean_new (and its number/normalized forms) as keys so a renamed target never resolves backwards
+    keys_to_drop = {clean_new, str(new_label).strip(), decode_raw_label(new_label)}
+    m_new_num = re.fullmatch(r'מקלט\s+(\d+)', clean_new)
+    if m_new_num:
+        keys_to_drop.add(m_new_num.group(1))
+    for k_drop in keys_to_drop:
+        if k_drop:
+            aliases.pop(k_drop, None)
+
+    # Update any chained aliases that previously pointed to old_label
+    old_match_set = {x for x in (clean_old, dec_old) if x}
+    for k, v in list(aliases.items()):
+        if v in old_match_set and k not in keys_to_drop:
+            aliases[k] = clean_new
+
+    if clean_old and clean_old != clean_new:
+        aliases[clean_old] = clean_new
+    if dec_old and dec_old != clean_new:
+        aliases[dec_old] = clean_new
+
+    # Only add numeric shorthand alias if old_label wasn't itself a pure different number collision or keep explicit
+    num_match = re.search(r'(\d+)', clean_old)
     if num_match:
         num = num_match.group(1)
-        aliases[num] = clean_new
-        aliases[f"מקלט {num}"] = clean_new
+        if num != clean_new and f"מקלט {num}" != clean_new:
+            aliases[num] = clean_new
+            aliases[f"מקלט {num}"] = clean_new
 
     _RECORDER_ALIASES_CACHE = aliases
     try:
@@ -211,11 +256,35 @@ def normalize_recorder_label(raw_label: Optional[str]) -> Optional[str]:
 
     # Hebrew words
     if any('֐' <= c <= '׿' for c in clean):
-        if not clean.startswith('מקלט'):
-            return f"מקלט {clean}"
-        return clean
+        cand = clean if clean.startswith('מקלט') else f"מקלט {clean}"
+        if cand in aliases:
+            return aliases[cand]
+        return cand
 
     return clean
+
+def resolve_recorder_folder_label(folder_name: str) -> str:
+    """
+    Resolves a recorder subfolder name on disk:
+    - Applies custom user aliases (e.g. 'מקלט מדברה' -> 'מקלט 2').
+    - Preserves custom Hebrew folder names like 'בית מדרש' without prepending 'מקלט '.
+    - Normalizes raw USB/numeric/English folder names (e.g. '4', 'RECORDER 4').
+    """
+    raw = str(folder_name or "").strip()
+    if not raw:
+        return "מקלט 1"
+    aliases = get_recorder_aliases()
+    if raw in aliases:
+        return aliases[raw]
+    dec = decode_raw_label(raw)
+    if dec in aliases:
+        return aliases[dec]
+    norm = normalize_recorder_label(raw)
+    if norm and norm in aliases:
+        return aliases[norm]
+    if any('֐' <= c <= '׿' for c in dec) and not re.search(r'\\[xX0-7]', raw):
+        return clean_user_recorder_label(dec)
+    return norm or clean_user_recorder_label(dec)
 
 def get_recorder_sources() -> Dict[str, str]:
     global _RECORDER_SOURCES_CACHE
@@ -315,8 +384,7 @@ def migrate_recorder_folder_on_disk(old_label: str, new_label: str):
 
     dirs_to_check = []
     try:
-        from core.watcher import get_sorting_dir
-        s_dir = get_sorting_dir()
+        s_dir = config.get_final_target_dir()
         if s_dir and s_dir.exists():
             dirs_to_check.append(s_dir)
     except Exception:
@@ -382,7 +450,6 @@ def migrate_recorder_folder_on_disk(old_label: str, new_label: str):
                                 pass
 
             # 2. Check for loose files in root that belonged to this recorder
-            target_new_dir.mkdir(parents=True, exist_ok=True)
             sources = get_recorder_sources()
             sources_modified = False
             with os.scandir(str(base_dir)) as it:
@@ -391,6 +458,7 @@ def migrate_recorder_folder_on_disk(old_label: str, new_label: str):
                         rec = sources.get(entry.name)
                         rec_norm = normalize_recorder_label(rec) if rec else None
                         if rec and (rec in old_variants or rec_norm in old_variants or rec_norm == norm_old):
+                            target_new_dir.mkdir(parents=True, exist_ok=True)
                             dest_file = target_new_dir / entry.name
                             try:
                                 os.replace(entry.path, str(dest_file))
@@ -426,20 +494,24 @@ def set_all_recorders_source(old_label: str, new_label: str):
             sources[fn] = norm_new
             updated = True
 
-    # Also explicitly map all pending files in sorting_dir matching this recorder
+    # Also explicitly map all pending files in sorting_dir (root and 1-level subfolders) matching this recorder
     try:
-        from core.watcher import get_sorting_dir
-        sorting_dir = get_sorting_dir()
+        sorting_dir = config.get_final_target_dir()
         if sorting_dir and sorting_dir.exists():
             for entry in os.scandir(sorting_dir):
                 if entry.is_file() and entry.name.lower().endswith(tuple(config.AUDIO_EXTENSIONS)):
                     curr_lbl = sources.get(entry.name)
-                    if not curr_lbl:
+                    if not curr_lbl or curr_lbl == norm_old or curr_lbl == old_label or (normalize_recorder_label(curr_lbl) == norm_old):
                         sources[entry.name] = norm_new
                         updated = True
-                    elif curr_lbl == norm_old or curr_lbl == old_label or (normalize_recorder_label(curr_lbl) == norm_old):
-                        sources[entry.name] = norm_new
-                        updated = True
+                elif entry.is_dir() and not entry.name.startswith("."):
+                    if entry.name == clean_new or entry.name == old_label or entry.name == norm_old:
+                        with os.scandir(entry.path) as sub_it:
+                            for sub_entry in sub_it:
+                                if sub_entry.is_file() and sub_entry.name.lower().endswith(tuple(config.AUDIO_EXTENSIONS)):
+                                    if sources.get(sub_entry.name) != norm_new:
+                                        sources[sub_entry.name] = norm_new
+                                        updated = True
     except Exception:
         pass
 
@@ -448,6 +520,24 @@ def set_all_recorders_source(old_label: str, new_label: str):
         RECORDER_SOURCES_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(RECORDER_SOURCES_FILE, "w", encoding="utf-8") as f:
             json.dump(sources, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+def apply_default_recorder_fixes(force: bool = False):
+    """
+    Ensures built-in recorder mappings (e.g. 'מקלט מדברה' -> 'מקלט 2') are synced
+    in aliases, recorder_sources.json, and physical folders on disk.
+    """
+    global _DEFAULT_FIXES_APPLIED
+    if _DEFAULT_FIXES_APPLIED and not force:
+        return
+    try:
+        aliases = get_recorder_aliases()
+        for old_lbl, target_lbl in DEFAULT_RECORDER_ALIASES.items():
+            effective = aliases.get(old_lbl, target_lbl)
+            if effective and effective != old_lbl:
+                migrate_recorder_folder_on_disk(old_lbl, effective)
+        _DEFAULT_FIXES_APPLIED = True
     except Exception:
         pass
 

@@ -286,9 +286,14 @@ def start_watching(poll_interval: float = 2.0) -> None:
     print(f"[*] Poll interval: {poll_interval}s. Press Ctrl+C to stop.")
     print("=" * 60)
 
-    # Initial cleanup
+    # Initial cleanup and recorder alias/folder migration sync
     cleanup_temp_files()
     cleanup_incomplete_transfers()
+    try:
+        from web import storage
+        storage.apply_default_recorder_fixes()
+    except Exception:
+        pass
 
     # Start automatic USB ingestion daemon in background thread
     usb_thread = threading.Thread(target=start_usb_daemon, daemon=True)

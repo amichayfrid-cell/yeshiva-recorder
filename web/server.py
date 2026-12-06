@@ -499,7 +499,9 @@ def list_pending_lessons(request: Request):
         return JSONResponse(_PENDING_LESSONS_CACHE)
 
     lessons = []
-    
+    storage.apply_default_recorder_fixes()
+    existing_sources = storage.get_recorder_sources()
+
     # Target 1: USB Ingestion / needs_review directory
     sorting_dir = get_sorting_dir()
     scan_sources = [
@@ -571,12 +573,30 @@ def list_pending_lessons(request: Request):
                 custom_label = source_label
                 if source_key == "recorder":
                     # 1. If file is already inside a recorder subfolder (e.g. שיעורי השבוע/מקלט 4/(...))
-                    is_subfolder = (f.parent.resolve() != target_dir.resolve())
+                    is_subfolder = (curr_path.parent.resolve() != target_dir.resolve())
                     if is_subfolder:
-                        sub_name = f.parent.name
-                        norm_sub = storage.normalize_recorder_label(sub_name) or sub_name
-                        custom_label = norm_sub
-                        storage.set_recorder_source(curr_fn, norm_sub)
+                        sub_name = curr_path.parent.name
+                        resolved_sub = storage.resolve_recorder_folder_label(sub_name)
+                        custom_label = resolved_sub
+                        if resolved_sub != sub_name:
+                            try:
+                                rec_sub_dir = target_dir / resolved_sub
+                                rec_sub_dir.mkdir(parents=True, exist_ok=True)
+                                dest_file = rec_sub_dir / curr_fn
+                                if curr_path.resolve() != dest_file.resolve():
+                                    old_parent = curr_path.parent
+                                    os.replace(str(curr_path), str(dest_file))
+                                    os.utime(str(dest_file), (st.st_atime, st.st_mtime))
+                                    curr_path = dest_file
+                                    try:
+                                        old_parent.rmdir()
+                                    except Exception:
+                                        pass
+                            except Exception:
+                                pass
+                        if existing_sources.get(curr_fn) != resolved_sub:
+                            storage.set_recorder_source(curr_fn, resolved_sub)
+                            existing_sources[curr_fn] = resolved_sub
                     else:
                         # 2. File is loose in the root of שיעורי השבוע -> identify recorder and organize into subfolder
                         rec = storage.get_recorder_source(curr_fn, filepath=curr_path)
@@ -597,9 +617,11 @@ def list_pending_lessons(request: Request):
                                 os.replace(str(curr_path), str(dest_file))
                                 os.utime(str(dest_file), (st.st_atime, st.st_mtime))
                                 curr_path = dest_file
-                                storage.set_recorder_source(curr_fn, custom_label)
                         except Exception:
                             pass
+                        if existing_sources.get(curr_fn) != custom_label:
+                            storage.set_recorder_source(curr_fn, custom_label)
+                            existing_sources[curr_fn] = custom_label
                 
                 lessons.append({
                     "filename": curr_fn,
@@ -653,8 +675,6 @@ def set_recorder_source(
 
     if is_update_all:
         storage.set_all_recorders_source(old_label or "מקלט שמע", clean_label)
-        if old_label and old_label != "מקלט שמע":
-            storage.set_all_recorders_source("מקלט שמע", clean_label)
     else:
         if clean_fn:
             storage.set_recorder_source(clean_fn, clean_label)
