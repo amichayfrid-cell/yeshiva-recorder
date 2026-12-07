@@ -83,7 +83,7 @@ All rules below are **non-negotiable**. Violating them causes production regress
 3. **ALWAYS use `sudo -n` (non-interactive) with backoff/cooldown** for mount/umount/mkdir/rmdir/rm operations in `core/usb_ingest.py` (`_MOUNT_FAILURE_BACKOFF`, `_STALE_CLEANUP_COOLDOWN`) so the daemon never hangs waiting for a password or spams systemd journals.
 4. **NEVER break `/etc/sudoers.d/yeshiva-usb-mount` ownership or permissions.** In `setup_server_keepalive.sh`, ALWAYS validate with `visudo -cf`, set `sudo chown root:root /etc/sudoers.d/yeshiva-usb-mount`, and set `sudo chmod 440 /etc/sudoers.d/yeshiva-usb-mount`.
 5. **NEVER treat CIFS/SMB/NFS network shares as removable USB drives** in `get_removable_mounts()`.
-6. **Keep SMB mounts soft with timeouts (`soft,timeo=50`)** in `setup_server_keepalive.sh` so Windows server hiccups never freeze Python worker processes in uninterruptible D-state.
+6. **Keep SMB mounts soft with valid CIFS options (`soft,echo_interval=10`)** in `setup_server_keepalive.sh` and `setup_smb_mount.sh` so Windows server hiccups never freeze Python worker processes in uninterruptible D-state. **NEVER use NFS-only `timeo=` on CIFS mounts** — the Linux kernel rejects it with `cifs: Unknown parameter 'timeo'` (`mount error(22): Invalid argument`) on reboot.
 
 ---
 

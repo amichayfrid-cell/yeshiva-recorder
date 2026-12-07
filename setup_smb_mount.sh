@@ -52,7 +52,7 @@ mkdir -p "$MOUNT_POINT"
 echo "[*] בודק עגינה לשיתוף..."
 umount "$MOUNT_POINT" 2>/dev/null || true
 mount -t cifs "$SHARE_PATH" "$MOUNT_POINT" \
-  -o credentials="$CRED_FILE",iocharset=utf8,file_mode=0777,dir_mode=0777,vers=3.0,noperm
+  -o credentials="$CRED_FILE",iocharset=utf8,file_mode=0777,dir_mode=0777,vers=3.0,soft,echo_interval=10,noperm
 
 # 6. יצירת תיקיית 'שיעורי השבוע' בשיתוף
 TARGET_DIR="$MOUNT_POINT/שיעורי השבוע"
@@ -67,7 +67,7 @@ echo "[*] מגדיר עגינה אוטומטית בעליית השרת ב-/etc/f
 sed -i "\|$MOUNT_POINT|d" /etc/fstab
 
 FSTAB_SHARE_PATH=$(echo "$SHARE_PATH" | sed 's/ /\\040/g')
-FSTAB_ENTRY="$FSTAB_SHARE_PATH $MOUNT_POINT cifs credentials=$CRED_FILE,iocharset=utf8,file_mode=0777,dir_mode=0777,vers=3.0,noperm,_netdev 0 0"
+FSTAB_ENTRY="$FSTAB_SHARE_PATH $MOUNT_POINT cifs credentials=$CRED_FILE,iocharset=utf8,file_mode=0777,dir_mode=0777,vers=3.0,soft,echo_interval=10,noperm,_netdev,nofail,x-systemd.automount,x-systemd.mount-timeout=10 0 0"
 echo "$FSTAB_ENTRY" >> /etc/fstab
 
 echo ""

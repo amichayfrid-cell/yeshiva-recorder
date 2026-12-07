@@ -82,30 +82,39 @@ if [ -f "/etc/yeshiva_smb.cred" ]; then
     fi
     echo "==> [KeepAlive] Detected SMB Server host: $SMB_SERVER"
     
-    # 2. Update /etc/fstab with soft mount & timeout so SMB disconnects never hang processes
+    # 2. Update /etc/fstab with valid CIFS soft mount & echo_interval (NEVER NFS-only timeo=)
+    CIFS_BASE_OPTS="credentials=/etc/yeshiva_smb.cred,iocharset=utf8,file_mode=0777,dir_mode=0777,vers=3.0,soft,echo_interval=10,noperm,_netdev,nofail,x-systemd.automount,x-systemd.mount-timeout=10"
     sudo sed -i '/yeshiva_upload/d' /etc/fstab 2>/dev/null || true
-    echo "//$SMB_SERVER/העלאת\040שיעורים /mnt/yeshiva_upload cifs credentials=/etc/yeshiva_smb.cred,iocharset=utf8,file_mode=0777,dir_mode=0777,vers=3.0,soft,timeo=50,nofail,x-systemd.automount 0 0" | sudo tee -a /etc/fstab >/dev/null 2>&1 || true
-    sudo sed -i '/yeshiva_share/ s/,vers=3.0,/,vers=3.0,soft,timeo=50,/' /etc/fstab 2>/dev/null || true
-    sudo sed -i '/yeshiva_share/ s/soft,timeo=50,soft,timeo=50,/soft,timeo=50,/' /etc/fstab 2>/dev/null || true
-    sudo systemctl daemon-reload 2>/dev/null || true
-    
-    # 3. Mount if not currently mounted
-    if ! mountpoint -q /mnt/yeshiva_upload; then
-        echo "==> [KeepAlive] Mounting //$SMB_SERVER/העלאת שיעורים to /mnt/yeshiva_upload..."
-        sudo mount /mnt/yeshiva_upload 2>/dev/null || \
-        sudo mount -t cifs "//$SMB_SERVER/העלאת שיעורים" /mnt/yeshiva_upload \
-          -o credentials="/etc/yeshiva_smb.cred",iocharset=utf8,file_mode=0777,dir_mode=0777,vers=3.0,noperm 2>/dev/null || \
-        sudo mount -t cifs "//$SMB_SERVER/העלאת שיעורים" /mnt/yeshiva_upload \
-          -o credentials="/etc/yeshiva_smb.cred",iocharset=utf8,file_mode=0777,dir_mode=0777,noperm 2>/dev/null || \
-        sudo mount -t cifs "//mdserver/העלאת שיעורים" /mnt/yeshiva_upload \
-          -o credentials="/etc/yeshiva_smb.cred",iocharset=utf8,file_mode=0777,dir_mode=0777,vers=3.0,noperm 2>/dev/null || true
+    echo "//$SMB_SERVER/העלאת\040שיעורים /mnt/yeshiva_upload cifs ${CIFS_BASE_OPTS} 0 0" | sudo tee -a /etc/fstab >/dev/null 2>&1 || true
+
+    # Repair existing yeshiva_share entry: strip invalid CIFS 'timeo=...' and ensure soft,echo_interval=10
+    if grep -q "yeshiva_share" /etc/fstab 2>/dev/null; then
+        sudo sed -i -E '/yeshiva_share/ s/,timeo=[0-9]+//g' /etc/fstab 2>/dev/null || true
+        sudo sed -i -E '/yeshiva_share/ s/,soft(,echo_interval=[0-9]+)?//g' /etc/fstab 2>/dev/null || true
+        sudo sed -i '/yeshiva_share/ s/,vers=3.0,/,vers=3.0,soft,echo_interval=10,/' /etc/fstab 2>/dev/null || true
     fi
-    
-    if mountpoint -q /mnt/yeshiva_upload; then
-        FILE_COUNT=$(ls -1 "/mnt/yeshiva_upload" 2>/dev/null | wc -l)
-        echo "==> [KeepAlive] SUCCESS: /mnt/yeshiva_upload is mounted! Found $FILE_COUNT items."
+    sudo systemctl daemon-reload 2>/dev/null || true
+    sudo systemctl reset-failed mnt-yeshiva_share.mount mnt-yeshiva_upload.mount 2>/dev/null || true
+
+    # 3. Ensure both CIFS shares are actually mounted (findmnt -t cifs ignores autofs wrappers)
+    for MNT in /mnt/yeshiva_share /mnt/yeshiva_upload; do
+        if ! findmnt -n -t cifs "$MNT" >/dev/null 2>&1; then
+            echo "==> [KeepAlive] Mounting $MNT..."
+            sudo mount "$MNT" 2>/dev/null || timeout 10 ls "$MNT" >/dev/null 2>&1 || true
+        fi
+    done
+
+    if findmnt -n -t cifs /mnt/yeshiva_share >/dev/null 2>&1; then
+        echo "==> [KeepAlive] SUCCESS: /mnt/yeshiva_share is mounted via CIFS!"
     else
-        echo "==> [KeepAlive] Note: /mnt/yeshiva_upload direct mount not active yet, checking subfolder fallback..."
+        echo "==> [KeepAlive] WARNING: /mnt/yeshiva_share CIFS mount is not active yet."
+    fi
+
+    if findmnt -n -t cifs /mnt/yeshiva_upload >/dev/null 2>&1; then
+        FILE_COUNT=$(ls -1 "/mnt/yeshiva_upload" 2>/dev/null | wc -l)
+        echo "==> [KeepAlive] SUCCESS: /mnt/yeshiva_upload is mounted via CIFS! Found $FILE_COUNT items."
+    else
+        echo "==> [KeepAlive] Note: /mnt/yeshiva_upload direct CIFS mount not active yet, checking subfolder fallback..."
     fi
 fi
 

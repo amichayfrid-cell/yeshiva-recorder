@@ -11,7 +11,7 @@
   - `web.service` — `active` על פורט `8000` (`uvicorn web.server:app`, `Restart=always`, `ADMIN_PASSWORD=Audio8`).
   - `recorder.service` — `active` (`main.py`: שאיבת USB + Watcher + Watchdog, `Restart=always`).
 - **חיבורי שרת קבצים (`mdserver` / `192.168.1.102`):**
-  - `/mnt/yeshiva_share` (`//mdserver/שיעורי שמע`) — מעוגן עם `soft,timeo=50` ומנתב לתיקיית `שיעורי השבוע/<מקלט>/`.
+  - `/mnt/yeshiva_share` (`//mdserver/שיעורי שמע`) — מעוגן עם `soft,echo_interval=10` ומנתב לתיקיית `שיעורי השבוע/<מקלט>/`.
   - `/mnt/yeshiva_upload` (`//mdserver/העלאת שיעורים`) — מעוגן עם `x-systemd.automount` וגיבוי תת-תיקייה.
 - **CI ואיכות קוד:** GitHub Actions (`.github/workflows/ci.yml`) ירוק — `compileall`, `ruff`, ו-**81/81 בדיקות `pytest`** עוברות בהצלחה.
 - **סביבה נקייה ורזה:** אין תלויות כבדות או שרידי Ollama ב-`main` (רשימת התלויות ב-`requirements.txt` כוללת 8 חבילות רזות בלבד).

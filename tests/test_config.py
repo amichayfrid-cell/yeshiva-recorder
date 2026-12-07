@@ -91,3 +91,20 @@ def test_get_upload_dirs_fallback_and_network_candidates(monkeypatch):
     assert config.NETWORK_UPLOAD_MOUNT in config.get_upload_dirs(force_refresh=False)
     config.invalidate_upload_dirs_cache()
     assert config.get_upload_dirs() == [config.LOCAL_UPLOAD_DIR]
+
+
+def test_cifs_mount_scripts_do_not_use_invalid_nfs_timeo_option():
+    """Linux CIFS kernel rejects NFS-only 'timeo=' with mount error(22): Invalid argument."""
+    repo_root = Path(__file__).resolve().parent.parent
+    for script_name in ("setup_server_keepalive.sh", "setup_smb_mount.sh"):
+        content = (repo_root / script_name).read_text(encoding="utf-8")
+        # Ignore comments and sed cleanup lines that explicitly strip legacy timeo=...
+        active_mount_lines = [
+            line for line in content.splitlines()
+            if "cifs" in line and not line.lstrip().startswith("#")
+        ]
+        for line in active_mount_lines:
+            assert "timeo=" not in line, f"Invalid CIFS option 'timeo=' found in {script_name}: {line}"
+            if "vers=3.0" in line:
+                assert "soft" in line and "echo_interval=" in line
+
